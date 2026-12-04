@@ -81,6 +81,14 @@ is
    function KU_CRL_Sign          (Cert : Certificate) return Boolean is
      ((Cert.Ext_Key_Usage and 16#0200#) /= 0);
 
+   --  RFC 9881 §5: ML-DSA keys may only assert digitalSignature (bit 0),
+   --  nonRepudiation (bit 1), keyCertSign (bit 5), and cRLSign (bit 6)
+   --  (= 16#C600#). Forbid all other bits (16#39FF# = not 16#C600#).
+   function Has_Bad_MLDSA_Key_Usage (Cert : Certificate) return Boolean is
+     (Is_Post_Quantum_Algorithm (PK_Algorithm (Cert))
+      and then Cert.Ext_Has_Key_Usage
+      and then (Cert.Ext_Key_Usage and 16#39FF#) /= 0);
+
    function Authority_Key_ID (Cert : Certificate) return Span is (Cert.S_Auth_Key_ID);
    function AKID_Serial (Cert : Certificate) return Span is (Cert.S_AKID_Serial);
    function Subject_Key_ID   (Cert : Certificate) return Span is (Cert.S_Subject_Key_ID);
@@ -327,6 +335,11 @@ is
 
       --  RFC 5280 §4.2.1.3: Key Usage must have at least one bit set
       if Cert.Ext_Has_Key_Usage and then Cert.Empty_Key_Usage then
+         return False;
+      end if;
+
+      --  RFC 9881 §5: ML-DSA keys forbid encryption/key-agreement KeyUsage bits
+      if Has_Bad_MLDSA_Key_Usage (Cert) then
          return False;
       end if;
 

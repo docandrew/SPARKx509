@@ -21,21 +21,24 @@ is
          --  Short form
          Len := N32 (B);
       elsif B = 16#81# then
-         --  Long form, 1 byte
+         --  Long form, 1 byte (DER requires Len >= 128)
          if Pos > DER'Last then OK := False; Len := 0; return; end if;
          Len := N32 (DER (Pos));
          Pos := Pos + 1;
+         if Len < 128 then OK := False; Len := 0; return; end if;
       elsif B = 16#82# then
-         --  Long form, 2 bytes
+         --  Long form, 2 bytes (DER requires Len >= 256)
          if not Can_Read (DER, Pos, 2) then OK := False; Len := 0; return; end if;
          Len := N32 (DER (Pos)) * 256 + N32 (DER (Pos + 1));
          Pos := Pos + 2;
+         if Len < 256 then OK := False; Len := 0; return; end if;
       elsif B = 16#83# then
-         --  Long form, 3 bytes
+         --  Long form, 3 bytes (DER requires Len >= 65536)
          if not Can_Read (DER, Pos, 3) then OK := False; Len := 0; return; end if;
          Len := N32 (DER (Pos)) * 65536 + N32 (DER (Pos + 1)) * 256 +
                 N32 (DER (Pos + 2));
          Pos := Pos + 3;
+         if Len < 65536 then OK := False; Len := 0; return; end if;
       else
          --  4+ byte lengths, indefinite form, or 0x80 — not valid DER
          OK := False;
@@ -230,6 +233,12 @@ is
          Algo := Algo_ECDSA_P384_SHA384;
       elsif OID_Match (DER, Start, Len, OID_Ed25519) then
          Algo := Algo_Ed25519;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_44) then
+         Algo := Algo_ML_DSA_44;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_65) then
+         Algo := Algo_ML_DSA_65;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_87) then
+         Algo := Algo_ML_DSA_87;
       elsif OID_Match (DER, Start, Len, OID_RSA) then
          Algo := Algo_RSA;
       elsif OID_Match (DER, Start, Len, OID_P256) then

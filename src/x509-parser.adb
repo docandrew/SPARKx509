@@ -352,9 +352,13 @@ is
       end if;
       Sig_Seq_End := Pos + Sig_Seq_Len;
       if Pos <= DER'Last then
-         pragma Warnings (Off, """Pos"" is set by ""Parse_Algorithm_OID"" but not used after the call");
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, Valid);
-         pragma Warnings (On, """Pos"" is set by ""Parse_Algorithm_OID"" but not used after the call");
+         --  RFC 9881 Section 2: ML-DSA AlgorithmIdentifier parameters MUST be absent.
+         if Valid and then Is_Post_Quantum_Algorithm (C.Sig_Algo)
+            and then Pos /= Sig_Seq_End
+         then
+            C.Bad_DER := True;
+         end if;
       end if;
       Pos := Sig_Seq_End;  --  skip any parameters
    end Parse_TBS_Sig_Algorithm;
@@ -543,6 +547,13 @@ is
          end if;
       end if;
 
+      --  RFC 9881 Section 2: ML-DSA AlgorithmIdentifier parameters MUST be absent.
+      if Valid and then Is_Post_Quantum_Algorithm (PK_Algo_ID)
+         and then Pos /= Algo_End
+      then
+         C.Bad_PubKey := True;
+      end if;
+
       C.PK_Algo := PK_Algo_ID;
       Pos := Algo_End;
 
@@ -702,13 +713,27 @@ is
             pragma Warnings (On, """Pos"" is set by ""Skip"" but not used");
          end if;
       else
-         --  EC / Ed25519: raw key bytes in BIT STRING
+         --  EC / Ed25519 / ML-DSA: raw key bytes in BIT STRING
+         if PK_Algo_ID = Algo_ML_DSA_44
+            and then (Unused_Bits /= 0 or else BStr_Len /= 1312)
+         then
+            C.Bad_PubKey := True;
+         elsif PK_Algo_ID = Algo_ML_DSA_65
+            and then (Unused_Bits /= 0 or else BStr_Len /= 1952)
+         then
+            C.Bad_PubKey := True;
+         elsif PK_Algo_ID = Algo_ML_DSA_87
+            and then (Unused_Bits /= 0 or else BStr_Len /= 2592)
+         then
+            C.Bad_PubKey := True;
+         end if;
          Copy_Bytes (DER, Pos, BStr_Len, C.PK_Buf, C.PK_Buf_Len);
-         pragma Warnings (Off, """Pos"" is set by ""Skip"" but not used");
          Skip (DER, Pos, BStr_Len, Valid);
-         pragma Warnings (On, """Pos"" is set by ""Skip"" but not used");
       end if;
 
+      if Valid and then Pos /= SPKI_End then
+         C.Bad_DER := True;
+      end if;
       Pos := SPKI_End;
    end Parse_SPKI;
 
@@ -1262,6 +1287,12 @@ is
                              C.Ext_Key_Usage or
                              Unsigned_16
                                (DER (P + 1));
+                        end if;
+                        if BS_Len > 2 then
+                           --  More than 2 octets implies bits beyond bit 15
+                           --  (undefined KeyUsage bits); mark bit 15 so
+                           --  strict validators (RFC 9881 §5) reject it.
+                           C.Ext_Key_Usage := C.Ext_Key_Usage or 16#0001#;
                         end if;
                      end if;
                   end if;
@@ -2631,9 +2662,12 @@ is
             if Valid then
                SA2_End := Pos + SA2_Len;
                if Pos <= DER'Last then
-                  pragma Warnings (Off, """Pos"" is set by ""Parse_Algorithm_OID"" but not used");
                   Parse_Algorithm_OID (DER, Pos, SA2_Algo, Valid);
-                  pragma Warnings (On, """Pos"" is set by ""Parse_Algorithm_OID"" but not used");
+                  if Valid and then Is_Post_Quantum_Algorithm (SA2_Algo)
+                     and then Pos /= SA2_End
+                  then
+                     C.Bad_DER := True;
+                  end if;
                   C.Sig_Algo_2 := SA2_Algo;
                end if;
                Pos := SA2_End;  --  skip past entire algo sequence
@@ -2642,26 +2676,48 @@ is
       end if;
 
       --  Signature Value (BIT STRING)
-      if Valid and then Pos <= DER'Last and then DER (Pos) = TAG_BITSTRING then
+      if Valid then
+         if Pos > DER'Last or else DER (Pos) /= TAG_BITSTRING then
+            Valid := False;
+            return;
+         end if;
          declare
             Sig_Len     : N32;
             Sig_Unused  : Byte;
          begin
             Pos := Pos + 1;
-            if Pos <= DER'Last then
-               Parse_Length (DER, Pos, Sig_Len, Valid);
-               if Valid and then Sig_Len > 1 and then Pos <= DER'Last then
-                  Sig_Unused := DER (Pos);
-                  --  RFC 5280 4.1.1.3: the signature BIT STRING has no
-                  --  unused bits. Anything else is a malleable encoding
-                  --  (the same bytes could carry two "signatures").
-                  if Sig_Unused /= 0 then
-                     C.Bad_DER := True;
-                  end if;
-                  Pos := Pos + 1;
-                  Sig_Len := Sig_Len - 1;
-                  Copy_Bytes (DER, Pos, Sig_Len, C.Sig_Buf, C.Sig_Buf_Len);
-               end if;
+            if Pos > DER'Last then
+               Valid := False;
+               return;
+            end if;
+            Parse_Length (DER, Pos, Sig_Len, Valid);
+            if not Valid or else Sig_Len < 2 or else Pos > DER'Last
+              or else not Can_Read (DER, Pos, Sig_Len)
+            then
+               Valid := False;
+               return;
+            end if;
+            Sig_Unused := DER (Pos);
+            --  RFC 5280 4.1.1.3: the signature BIT STRING has no
+            --  unused bits. Anything else is a malleable encoding
+            --  (the same bytes could carry two "signatures").
+            if Sig_Unused /= 0 then
+               C.Bad_DER := True;
+            end if;
+            Pos := Pos + 1;
+            Sig_Len := Sig_Len - 1;
+            if (C.Sig_Algo = Algo_ML_DSA_44 and then Sig_Len /= 2420)
+               or else (C.Sig_Algo = Algo_ML_DSA_65 and then Sig_Len /= 3309)
+               or else (C.Sig_Algo = Algo_ML_DSA_87 and then Sig_Len /= 4627)
+            then
+               C.Bad_DER := True;
+            end if;
+            Copy_Bytes (DER, Pos, Sig_Len, C.Sig_Buf, C.Sig_Buf_Len);
+            Pos := Pos + Sig_Len;
+            --  Reject trailing bytes after signatureValue inside the outer
+            --  Certificate SEQUENCE / input buffer (prevents DER malleability).
+            if Pos /= DER'Last + 1 then
+               Valid := False;
             end if;
          end;
       end if;
