@@ -12,6 +12,7 @@ alr -n --no-tty build
 
 echo "== smoke tests =="
 tests/smoke/run.sh
+tests/smoke/run_mldsa.sh
 
 echo "== extended key usage tests =="
 tests/eku/run.sh

@@ -532,6 +532,10 @@ is
          if Alg_End > B_End or else Pos >= Alg_End then OK := False; return; end if;
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, OK);
          if not OK then return; end if;
+         if Is_Post_Quantum_Algorithm (C.Sig_Algo) and then Pos /= Alg_End then
+            OK := False;
+            return;
+         end if;
          Pos := Alg_End;
       end;
 

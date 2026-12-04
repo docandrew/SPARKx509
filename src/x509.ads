@@ -43,11 +43,18 @@ is
       Algo_ECDSA_P256_SHA256,
       Algo_ECDSA_P384_SHA384,
       Algo_Ed25519,
+      --  Post-quantum signature / public key algorithms (RFC 9881 / FIPS 204)
+      Algo_ML_DSA_44,
+      Algo_ML_DSA_65,
+      Algo_ML_DSA_87,
       --  Public key algorithms
       Algo_RSA,
       Algo_EC_P256,
       Algo_EC_P384,
       Algo_EC_Ed25519);
+
+   function Is_Post_Quantum_Algorithm (Algo : Algorithm_ID) return Boolean is
+     (Algo in Algo_ML_DSA_44 | Algo_ML_DSA_65 | Algo_ML_DSA_87);
 
    ----------------------------------------------------------------------------
    --  Span: a byte range [First..Last] into the DER buffer
@@ -178,7 +185,7 @@ is
    --  Public key getters (self-contained, copied during parse)
    ----------------------------------------------------------------------------
 
-   Max_PK_Bytes : constant := 1024;  --  RSA-8192 modulus
+   Max_PK_Bytes : constant := 2592;  --  ML-DSA-87 public key (2592 B; RSA-8192 = 1024 B)
 
    function PK_Algorithm  (Cert : Certificate) return Algorithm_ID;
    function PK_Length      (Cert : Certificate) return N32;
@@ -193,7 +200,7 @@ is
    --  Signature getters (self-contained, copied during parse)
    ----------------------------------------------------------------------------
 
-   Max_Sig_Bytes : constant := 1024;  --  RSA-8192 signature
+   Max_Sig_Bytes : constant := 4627;  --  ML-DSA-87 signature (4627 B; RSA-8192 = 1024 B)
 
    function Sig_Algorithm  (Cert : Certificate) return Algorithm_ID;
    function Sig_Length      (Cert : Certificate) return N32;
@@ -406,6 +413,11 @@ is
    --  RFC 5280 §4.2.1.6: SAN must not be malformed (empty or blank DNS)
    function Has_Bad_SAN (Cert : Certificate) return Boolean;
    --  RFC 5280 §4.2.1.3: Key Usage must have at least one bit set
+   --  RFC 9881 Section 5: ML-DSA subject public keys MUST NOT assert
+   --  keyEncipherment, dataEncipherment, keyAgreement, encipherOnly, or
+   --  decipherOnly in Key Usage.
+   function Has_Bad_MLDSA_Key_Usage (Cert : Certificate) return Boolean;
+
    function Has_Empty_Key_Usage_Value (Cert : Certificate) return Boolean;
    --  RFC 5280 §4.2.1.2: CA certs should have Subject Key ID
    function CA_Missing_Subject_Key_ID (Cert : Certificate) return Boolean;
@@ -496,6 +508,8 @@ is
         and not Has_Bad_SAN (Cert)
         --  RFC 5280 4.2.1.3: Key Usage must have at least one bit set
         and not Has_Empty_Key_Usage_Value (Cert)
+        --  RFC 9881 5: ML-DSA keys forbid encryption/key-agreement KeyUsage bits
+        and not Has_Bad_MLDSA_Key_Usage (Cert)
         --  RFC 5280 4.2.1.2: CA certs should have Subject Key ID
         and not CA_Missing_Subject_Key_ID (Cert)
         --  RFC 5280 4.1.2.8: uniqueIDs only in v2/v3

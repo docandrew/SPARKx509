@@ -461,6 +461,9 @@ is
          if Pos >= Alg_End then return; end if;
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, Valid);
          if not Valid then return; end if;
+         if Is_Post_Quantum_Algorithm (C.Sig_Algo) and then Pos /= Alg_End then
+            return;
+         end if;
          Pos := Alg_End;  --  skip parameters
          if Pos > TBS_End then return; end if;
       end;
@@ -533,8 +536,9 @@ is
          end;
       end if;
 
-      --  crlExtensions [0] EXPLICIT Extensions OPTIONAL
+      --  crlExtensions [0] EXPLICIT Extensions OPTIONAL (RFC 5280 5.1.2.1: v2 only)
       if Pos < TBS_End then
+         if C.CRL_Version < 2 then return; end if;
          if DER (Pos) /= TAG_CRL_EXTENSIONS then return; end if;
          Parse_CRL_Extensions (DER, Pos, C, Valid);
          if not Valid then return; end if;
@@ -561,6 +565,9 @@ is
          if Pos >= Alg_End then return; end if;
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo_2, Valid);
          if not Valid then return; end if;
+         if Is_Post_Quantum_Algorithm (C.Sig_Algo_2) and then Pos /= Alg_End then
+            return;
+         end if;
          Pos := Alg_End;
       end;
 
