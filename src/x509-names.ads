@@ -10,7 +10,9 @@ is
      (Cert     : Certificate;
       DER      : Byte_Seq;
       Hostname : String) return Boolean
-   with Pre => DER'First = 0 and DER'Last < N32'Last;
+   with Pre  => DER'First = 0 and DER'Last < N32'Last,
+        Post => (if Matches_Hostname'Result then
+                   Is_Valid (Cert) and then Hostname'Length > 0);
 
    --  CABF BR 7.1.4.3: if the cert has a Subject CN, it must be a
    --  byte-for-byte copy of a SAN dNSName or iPAddress value.
@@ -38,8 +40,11 @@ is
       Cert_DER   : Byte_Seq;
       Issuer     : Certificate;
       Issuer_DER : Byte_Seq) return Boolean
-   with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
-               and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last;
+   with Pre  => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+                and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last,
+        Post => (if Issuer_Matches'Result then
+                   Issuer_Raw (Cert).Present
+                   and then Subject_Raw (Issuer).Present);
 
    --  RFC 5280 §4.2.1.10: Name constraints satisfaction.
    function Satisfies_Name_Constraints

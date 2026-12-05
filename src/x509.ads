@@ -275,7 +275,12 @@ is
    --  Now is typically Ada.Calendar.Clock.
    function Is_Date_Valid
      (Cert : Certificate;
-      Now  : Date_Time) return Boolean;
+      Now  : Date_Time) return Boolean
+   with Post =>
+     Is_Date_Valid'Result =
+       (Is_Valid (Cert)
+        and then DT_Before_Or_Equal (Not_Before (Cert), Now)
+        and then DT_Before_Or_Equal (Now, Not_After (Cert)));
 
    --  Check if a hostname matches the certificate.
    --  Checks Subject CN and SAN DNS names.
@@ -284,8 +289,10 @@ is
      (Cert     : Certificate;
       DER      : Byte_Seq;
       Hostname : String) return Boolean
-   with Pre => DER'First = 0 and DER'Last < N32'Last
-               and Spans_Valid (Cert, DER'Last);
+   with Pre  => DER'First = 0 and DER'Last < N32'Last
+                and Spans_Valid (Cert, DER'Last),
+        Post => (if Matches_Hostname'Result then
+                   Is_Valid (Cert) and then Hostname'Length > 0);
 
    --  CABF BR 7.1.4.3: if the cert has a Subject CN, it must be a
    --  byte-for-byte copy of a SAN dNSName or iPAddress value.
@@ -322,17 +329,23 @@ is
       Cert_DER  : Byte_Seq;
       Issuer    : Certificate;
       Issuer_DER : Byte_Seq) return Boolean
-   with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
-               and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
-               and Spans_Valid (Cert, Cert_DER'Last)
-               and Spans_Valid (Issuer, Issuer_DER'Last);
+   with Pre  => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+                and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
+                and Spans_Valid (Cert, Cert_DER'Last)
+                and Spans_Valid (Issuer, Issuer_DER'Last),
+        Post => (if Issuer_Matches'Result then
+                   Issuer_Raw (Cert).Present
+                   and then Subject_Raw (Issuer).Present);
    --  RFC 5280 §7.1: True only if both names are present and
    --  semantically equal after PrintableString/UTF8String
    --  normalization (case folding, whitespace collapsing/trimming).
 
    --  Check if the issuer's Key Usage allows cert signing.
    --  RFC 5280 §4.2.1.3: keyCertSign bit must be set.
-   function Issuer_May_Sign (Issuer : Certificate) return Boolean;
+   function Issuer_May_Sign (Issuer : Certificate) return Boolean
+   with Post =>
+     Issuer_May_Sign'Result =
+       (not Has_Key_Usage (Issuer) or else KU_Key_Cert_Sign (Issuer));
 
    --  The purpose a chain is being validated for, as it applies to the
    --  EKU of the certificates along it.
@@ -350,7 +363,18 @@ is
    --  on the issuer does.
    function Issuer_EKU_Allows_Signing
      (Issuer  : Certificate;
-      Purpose : EKU_Purpose := EKU_Any_Purpose) return Boolean;
+      Purpose : EKU_Purpose := EKU_Any_Purpose) return Boolean
+   with Post =>
+     Issuer_EKU_Allows_Signing'Result =
+       (not Has_EKU (Issuer)
+        or else Has_EKU_Any_Purpose (Issuer)
+        or else (case Purpose is
+                   when EKU_Server_Auth  => Has_EKU_Server_Auth (Issuer),
+                   when EKU_Client_Auth  => Has_EKU_Client_Auth (Issuer),
+                   when EKU_Any_Purpose  =>
+                     Has_EKU_Server_Auth (Issuer)
+                     or else Has_EKU_Client_Auth (Issuer),
+                   when EKU_Code_Signing => Has_EKU_Code_Signing (Issuer)));
 
    --  Check if the cert has EKU with id-kp-serverAuth (for TLS server validation).
    function Has_EKU_Server_Auth (Cert : Certificate) return Boolean;
@@ -493,9 +517,10 @@ is
         and (Version (Cert) >= 3 or else not Has_Extensions (Cert))
         --  RFC 5280 4.2: No duplicate extensions
         and not Has_Duplicate_Extension (Cert)
-        --  RFC 5280 4.1.1.2: TBS and outer sig algo must match when both known
-        and (Sig_Algorithm_2 (Cert) = Algo_Unknown
-             or else Sig_Algorithm (Cert) = Sig_Algorithm_2 (Cert))
+        --  RFC 5280 4.1.1.2: TBS and outer sig algos must both be known and match
+        and Sig_Algorithm_2 (Cert) /= Algo_Unknown
+        and Sig_Algorithm (Cert) = Sig_Algorithm_2 (Cert)
+        and Algorithms_Valid (Cert)
         --  RFC 5280 4.2.1.3: keyCertSign requires CA
         and not Has_Key_Cert_Sign_Without_CA (Cert)
         --  RFC 5280 4.2: Extension criticality enforcement
@@ -693,5 +718,7 @@ private
                   Span_In_Range (Cert.IP_SANs (I), DER_Last)));
 
    function Is_Valid (Cert : Certificate) return Boolean is (Cert.Valid_Flag);
+   function Issuer_Raw (Cert : Certificate) return Span is (Cert.S_Issuer_Raw);
+   function Subject_Raw (Cert : Certificate) return Span is (Cert.S_Subject_Raw);
 
 end X509;

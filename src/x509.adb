@@ -495,10 +495,9 @@ is
      (Cert.Requires_Staple);
    function Subject_Public_Key_Bits (Cert : Certificate) return Span is
      (Cert.S_SPKI_Bits);
-   function Issuer_Raw  (Cert : Certificate) return Span is (Cert.S_Issuer_Raw);
+   --  Issuer_Raw and Subject_Raw completed in x509.ads private section
    function CRL_Distribution_Points (Cert : Certificate) return Span is
      (Cert.S_CRL_DP);
-   function Subject_Raw (Cert : Certificate) return Span is (Cert.S_Subject_Raw);
 
    function Has_EKU_Any_Purpose (Cert : Certificate) return Boolean is
      (Cert.EKU_Has_Any);

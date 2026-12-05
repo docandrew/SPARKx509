@@ -11,7 +11,8 @@ is
    is
       --  Check if DER span matches Hostname exactly (case-insensitive)
       function Exact_Match (S : Span) return Boolean
-      with Pre => DER'First = 0 and DER'Last < N32'Last
+      with Pre  => DER'First = 0 and DER'Last < N32'Last,
+           Post => (if Exact_Match'Result then Hostname'Length > 0)
       is
          Len : N32;
       begin
@@ -57,7 +58,25 @@ is
       --  Hostname (e.g. *.example.com matches foo.example.com but
       --  not foo.bar.example.com).
       function Span_Matches (S : Span) return Boolean
-      with Pre => DER'First = 0 and DER'Last < N32'Last
+      with Pre  => DER'First = 0 and DER'Last < N32'Last,
+           Post =>
+             (if Span_Matches'Result then
+                Hostname'Length > 0
+                and then S.Present
+                and then S.Last >= S.First
+                and then
+                  (if S.Last - S.First + 1 >= 3
+                     and then Can_Read (DER, S.First, S.Last - S.First + 1)
+                     and then DER (S.First) = 16#2A#
+                     and then DER (S.First + 1) = 16#2E#
+                   then
+                     S.Last - S.First >= 4
+                     and then DER (S.First + 2) /= 16#2E#
+                     and then DER (S.Last) /= 16#2E#
+                     and then (for some K in S.First + 3 .. S.Last - 1 =>
+                                 DER (K) = 16#2E#)
+                     and then (for all K in S.First + 2 .. S.Last =>
+                                 DER (K) /= 16#2A#)))
       is
          Len : N32;
       begin
@@ -73,64 +92,103 @@ is
          if Len >= 3 and then DER (S.First) = 16#2A#    --  '*'
             and then DER (S.First + 1) = 16#2E#          --  '.'
          then
-            --  Find the first '.' in Hostname
+            --  RFC 6125 §6.4.3 / CABF BR: a wildcard must cover at least two
+            --  non-empty labels after "*." (e.g. "*.example.com", never
+            --  "*.com", "*..com", or "*.com."), and must not contain another
+            --  wildcard '*' or empty label ".." in the suffix.
+            if Len < 5 then
+               return False;
+            end if;
             declare
-               Dot_Pos : Natural := 0;
+               Wild_Rest_First  : constant N32 := S.First + 2;
+               Wild_Rest_Len    : constant N32 := Len - 2;
+               Has_Interior_Dot : Boolean := False;
             begin
-               for J in Hostname'Range loop
-                  if Hostname (J) = '.' then
-                     Dot_Pos := J;
-                     exit;
-                  end if;
-               end loop;
-
-               --  Must have a dot, and it must not be the first or last char
-               if Dot_Pos = 0
-                  or else Dot_Pos = Hostname'First
-                  or else Dot_Pos = Hostname'Last
+               if DER (Wild_Rest_First) = 16#2E#
+                  or else DER (S.Last) = 16#2E#
                then
                   return False;
                end if;
-
-               --  The part after the dot in Hostname must match
-               --  the part after "*." in the DER span
-               declare
-                  Wild_Rest_First : constant N32 := S.First + 2;
-                  Wild_Rest_Len   : constant N32 := Len - 2;
-                  Host_Rest_First : constant Natural := Dot_Pos + 1;
-                  Host_Rest_Len   : constant Natural :=
-                     Hostname'Last - Host_Rest_First + 1;
-               begin
-                  if N32 (Host_Rest_Len) /= Wild_Rest_Len then
+               for K in Wild_Rest_First .. S.Last loop
+                  pragma Loop_Invariant
+                    (Has_Interior_Dot =
+                       (for some M in Wild_Rest_First + 1 .. K - 1 =>
+                          M < S.Last and then DER (M) = 16#2E#));
+                  pragma Loop_Invariant
+                    (for all M in Wild_Rest_First .. K - 1 =>
+                       DER (M) /= 16#2A#);
+                  if DER (K) = 16#2A# then
                      return False;
                   end if;
-                  if Wild_Rest_Len = 0 then
-                     return False;
-                  end if;
-                  if not Can_Read (DER, Wild_Rest_First, Wild_Rest_Len) then
-                     return False;
-                  end if;
-                  pragma Assert (Host_Rest_First <= Hostname'Last);
-                  declare
-                     H_Idx : Natural := Host_Rest_First;
-                  begin
-                     for I in N32 range 0 .. Wild_Rest_Len - 1 loop
-                        pragma Loop_Invariant
-                          (Wild_Rest_First + Wild_Rest_Len - 1 <= DER'Last);
-                        pragma Loop_Invariant
-                          (H_Idx in Host_Rest_First .. Hostname'Last);
-                        pragma Loop_Invariant (I <= Wild_Rest_Len - 1);
-                        if To_Lower (DER (Wild_Rest_First + I)) /=
-                           Char_To_Lower (Hostname (H_Idx))
-                        then
+                  if DER (K) = 16#2E# then
+                     if K > Wild_Rest_First and then K < S.Last then
+                        if DER (K - 1) = 16#2E# then
                            return False;
                         end if;
-                        if H_Idx < Hostname'Last then
-                           H_Idx := H_Idx + 1;
-                        end if;
-                     end loop;
+                        Has_Interior_Dot := True;
+                     end if;
+                  end if;
+               end loop;
+               if not Has_Interior_Dot then
+                  return False;
+               end if;
+
+               --  Find the first '.' in Hostname
+               declare
+                  Dot_Pos : Natural := 0;
+               begin
+                  for J in Hostname'Range loop
+                     if Hostname (J) = '.' then
+                        Dot_Pos := J;
+                        exit;
+                     elsif Hostname (J) = '*' then
+                        return False;
+                     end if;
+                  end loop;
+
+                  --  Must have a dot, and it must not be the first or last char
+                  if Dot_Pos = 0
+                     or else Dot_Pos = Hostname'First
+                     or else Dot_Pos = Hostname'Last
+                  then
+                     return False;
+                  end if;
+
+                  --  The part after the dot in Hostname must match
+                  --  the part after "*." in the DER span
+                  declare
+                     Host_Rest_First : constant Natural := Dot_Pos + 1;
+                     Host_Rest_Len   : constant Natural :=
+                        Hostname'Last - Host_Rest_First + 1;
+                  begin
+                     if N32 (Host_Rest_Len) /= Wild_Rest_Len then
+                        return False;
+                     end if;
+                     if not Can_Read (DER, Wild_Rest_First, Wild_Rest_Len) then
+                        return False;
+                     end if;
+                     pragma Assert (Host_Rest_First <= Hostname'Last);
+                     declare
+                        H_Idx : Natural := Host_Rest_First;
+                     begin
+                        for I in N32 range 0 .. Wild_Rest_Len - 1 loop
+                           pragma Loop_Invariant
+                             (Wild_Rest_First + Wild_Rest_Len - 1 <= DER'Last);
+                           pragma Loop_Invariant
+                             (H_Idx in Host_Rest_First .. Hostname'Last);
+                           pragma Loop_Invariant (I <= Wild_Rest_Len - 1);
+                           if To_Lower (DER (Wild_Rest_First + I)) /=
+                              Char_To_Lower (Hostname (H_Idx))
+                           then
+                              return False;
+                           end if;
+                           if H_Idx < Hostname'Last then
+                              H_Idx := H_Idx + 1;
+                           end if;
+                        end loop;
+                     end;
+                     return True;
                   end;
-                  return True;
                end;
             end;
          else
@@ -140,7 +198,10 @@ is
       end Span_Matches;
 
       --  Check if Hostname looks like an IPv4 address (digits and dots only)
-      function Is_IPv4_String return Boolean is
+      function Is_IPv4_String return Boolean
+      with Post => (if Is_IPv4_String'Result then
+                       Hostname'Length >= 7 and Hostname'Length <= 15)
+      is
       begin
          if Hostname'Length < 7 or Hostname'Length > 15 then
             return False;
