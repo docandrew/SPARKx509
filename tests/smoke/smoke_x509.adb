@@ -47,8 +47,8 @@ procedure Smoke_X509 is
    end Load_DER;
 
 begin
-   if CLI.Argument_Count /= 1 then
-      Ada.Text_IO.Put_Line ("usage: smoke_x509 CERT.der");
+   if CLI.Argument_Count not in 1 .. 2 then
+      Ada.Text_IO.Put_Line ("usage: smoke_x509 CERT.der [WILDCARD_CERT.der]");
       CLI.Set_Exit_Status (CLI.Failure);
       return;
    end if;
@@ -112,6 +112,37 @@ begin
          Check (False, "test certificate long enough for truncation check");
       end if;
    end;
+
+   if CLI.Argument_Count = 2 then
+      declare
+         W_DER  : constant X509.Byte_Seq := Load_DER (CLI.Argument (2));
+         W_Cert : X509.Certificate;
+         W_OK   : Boolean;
+      begin
+         X509.Parse (W_DER, W_Cert, W_OK);
+         Check (W_OK and then X509.Is_Valid (W_Cert), "parse wildcard test cert");
+         if W_OK then
+            Check (X509.Matches_Hostname (W_Cert, W_DER, "foo.example.com"),
+                   "valid wildcard *.example.com matches foo.example.com");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "a.b.example.com"),
+                   "wildcard *.example.com rejects multi-label a.b.example.com");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "example.com"),
+                   "wildcard *.example.com rejects bare example.com");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "google.com"),
+                   "TLD wildcard *.com rejected for google.com (RFC 6125 6.4.3)");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "foo.*.example.com"),
+                   "double wildcard *.*.example.com rejected");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "*.example.com"),
+                   "literal '*' in hostname rejected against wildcard SAN");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "a.com."),
+                   "trailing-dot wildcard *.com. rejected");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, "a..com"),
+                   "empty-label wildcard *..com rejected");
+            Check (not X509.Matches_Hostname (W_Cert, W_DER, ""),
+                   "empty hostname rejected");
+         end if;
+      end;
+   end if;
 
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("SPARKx509 smoke: all checks passed");
