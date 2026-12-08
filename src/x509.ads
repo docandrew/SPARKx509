@@ -319,6 +319,18 @@ is
    --  Chain validation (structural checks between issuer and subject)
    ----------------------------------------------------------------------------
 
+   --  RFC 5280 §7.1: Semantic equality of two DER-encoded Name SEQUENCE
+   --  contents (RDN attributes matched by OID; PrintableString/UTF8String
+   --  values case-folded and whitespace-normalized).
+   function DN_Spans_Equal
+     (A_DER : Byte_Seq;
+      A     : Span;
+      B_DER : Byte_Seq;
+      B     : Span) return Boolean
+   with Pre  => A_DER'First = 0 and A_DER'Last < N32'Last
+                and B_DER'First = 0 and B_DER'Last < N32'Last,
+        Post => (if DN_Spans_Equal'Result then A.Present and then B.Present);
+
    --  RFC 5280 §7.1: Check if Issuer_DER's subject DN matches Cert_DER's
    --  issuer DN.  Comparison is semantic: RDN attributes are matched by
    --  OID, and PrintableString/UTF8String values are compared after
@@ -492,6 +504,11 @@ is
    --  cert commits to OCSP stapling and a client MUST fail the handshake
    --  when no stapled response arrives ("must-staple").
    function Must_Staple (Cert : Certificate) return Boolean;
+
+   --  RFC 6960 §4.2.2.2.1: id-pkix-ocsp-nocheck extension is present,
+   --  indicating an authorized OCSP responder cert does not need revocation
+   --  checking for its lifetime.
+   function Has_OCSP_NoCheck (Cert : Certificate) return Boolean;
 
    --  Comprehensive structural validation (everything except signature).
    --  The postcondition formally encodes RFC 5280 requirements:
@@ -682,6 +699,7 @@ private
       SAN_Critical_With_Subject : Boolean  := False;
       V3_UniqueID_NoExts   : Boolean       := False;
       Requires_Staple      : Boolean       := False;  --  RFC 7633
+      Ext_OCSP_NoCheck     : Boolean       := False;  --  RFC 6960 4.2.2.2.1
 
       --  subjectPublicKey BIT STRING content span (see Subject_Public_Key_Bits)
       S_SPKI_Bits          : Span;

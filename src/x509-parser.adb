@@ -2613,6 +2613,21 @@ is
                      end;
                   end if;
 
+               elsif OID_Match
+                  (DER, OID_Start, OID_Len, OID_OCSP_NOCHECK)
+               then
+                  --  RFC 6960 4.2.2.2.1: id-pkix-ocsp-nocheck value is NULL
+                  --  (05 00). Recognized whether critical or non-critical.
+                  if Val_End - Val_Start = 2
+                     and then Val_Start <= DER'Last - 1
+                     and then DER (Val_Start) = 16#05#
+                     and then DER (Val_Start + 1) = 16#00#
+                  then
+                     C.Ext_OCSP_NoCheck := True;
+                  else
+                     C.Bad_Ext_Content := True;
+                  end if;
+
                else
                   --  Unknown extension
                   if Is_Critical then
@@ -2820,6 +2835,7 @@ is
                          SAN_Critical_With_Subject => False,
                          V3_UniqueID_NoExts  => False,
                          Requires_Staple     => False,
+                         Ext_OCSP_NoCheck    => False,
                          S_SPKI_Bits         => (0, 0, False),
                          S_CRL_DP            => (0, 0, False));
 

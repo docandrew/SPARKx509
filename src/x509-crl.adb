@@ -274,6 +274,13 @@ is
       Wrap_End : N32;
       Exts_Len : N32;
       Exts_End : N32;
+      --  RFC 5280 5.2: a CRL MUST NOT include more than one instance of a
+      --  particular extension. Track seen OID spans (and cap cleanly) so a
+      --  duplicate extension can never silently overwrite an earlier one
+      --  (e.g. a second issuingDistributionPoint clearing scope flags).
+      Max_CRL_Exts : constant := 32;
+      Seen_OIDs    : array (1 .. Max_CRL_Exts) of Span := (others => (0, 0, False));
+      Seen_Count   : Natural := 0;
    begin
       Enter_Explicit (DER, Pos, TAG_CRL_EXTENSIONS, Wrap_End, OK);
       if not OK then return; end if;
@@ -292,6 +299,12 @@ is
          pragma Loop_Invariant (V.S_TBS = V'Loop_Entry.S_TBS);
          pragma Loop_Invariant (V.S_Issuer_Raw = V'Loop_Entry.S_Issuer_Raw);
          pragma Loop_Invariant (V.S_Revoked = V'Loop_Entry.S_Revoked);
+         pragma Loop_Invariant (Seen_Count <= Max_CRL_Exts);
+         pragma Loop_Invariant
+           (for all K in 1 .. Seen_Count =>
+              Seen_OIDs (K).Present
+              and then Seen_OIDs (K).First <= Seen_OIDs (K).Last
+              and then Seen_OIDs (K).Last <= DER'Last);
          pragma Loop_Variant (Increases => Pos);
          declare
             OID_Start, OID_Len : N32;
@@ -302,6 +315,39 @@ is
                             Val_Start, Val_Len, OK);
             if not OK then return; end if;
             if Pos > Exts_End then OK := False; return; end if;
+
+            --  Reject duplicate extension OIDs (RFC 5280 5.2).
+            if OID_Len > 0 and then Can_Read (DER, OID_Start, OID_Len) then
+               for K in 1 .. Seen_Count loop
+                  declare
+                     S_K   : constant Span := Seen_OIDs (K);
+                     K_Len : constant N32 := S_K.Last - S_K.First + 1;
+                     Same  : Boolean := (K_Len = OID_Len);
+                  begin
+                     if Same then
+                        for J in N32 range 0 .. OID_Len - 1 loop
+                           pragma Loop_Invariant (J < OID_Len);
+                           if DER (S_K.First + J) /= DER (OID_Start + J) then
+                              Same := False;
+                              exit;
+                           end if;
+                        end loop;
+                     end if;
+                     if Same then
+                        OK := False;
+                        return;
+                     end if;
+                  end;
+               end loop;
+               if Seen_Count < Max_CRL_Exts then
+                  Seen_Count := Seen_Count + 1;
+                  Seen_OIDs (Seen_Count) :=
+                    (First => OID_Start, Last => OID_Start + OID_Len - 1, Present => True);
+               else
+                  OK := False;
+                  return;
+               end if;
+            end if;
 
             if OID_Match (DER, OID_Start, OID_Len, OID_AKID) then
                --  AuthorityKeyIdentifier ::= SEQUENCE { [0] keyIdentifier ... }

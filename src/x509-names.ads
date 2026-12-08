@@ -34,6 +34,16 @@ is
       DER  : Byte_Seq) return Boolean
    with Pre => DER'First = 0 and DER'Last < N32'Last;
 
+   --  RFC 5280 §7.1: Semantic DN equality on raw Name content spans.
+   function DN_Spans_Equal
+     (A_DER : Byte_Seq;
+      A     : Span;
+      B_DER : Byte_Seq;
+      B     : Span) return Boolean
+   with Pre  => A_DER'First = 0 and A_DER'Last < N32'Last
+                and B_DER'First = 0 and B_DER'Last < N32'Last,
+        Post => (if DN_Spans_Equal'Result then A.Present and then B.Present);
+
    --  RFC 5280 §7.1: Issuer DN matching with semantic normalization.
    function Issuer_Matches
      (Cert       : Certificate;
