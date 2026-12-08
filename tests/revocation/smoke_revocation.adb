@@ -95,6 +95,8 @@ procedure Smoke_Revocation is
       Check (X509.Has_EKU_OCSP_Signing (R), "cert: responder has id-kp-OCSPSigning");
       Check (not X509.Has_EKU_OCSP_Signing (G), "cert: leaf lacks id-kp-OCSPSigning");
       Check (not X509.Has_EKU_OCSP_Signing (CA), "cert: CA lacks id-kp-OCSPSigning");
+      Check (X509.Has_OCSP_NoCheck (R), "cert: responder has id-pkix-ocsp-nocheck");
+      Check (not X509.Has_OCSP_NoCheck (G), "cert: leaf lacks id-pkix-ocsp-nocheck");
 
       declare
          B : constant X509.Span := X509.Subject_Public_Key_Bits (CA);
@@ -290,6 +292,114 @@ procedure Smoke_Revocation is
       begin
          X509.OCSP.Parse (Bad, V, OK);
          Check (not OK, "ocsp successful-without-body: rejected");
+      end;
+      --  RFC 5280 7.1 semantic DN_Spans_Equal: PrintableString vs UTF8String
+      --  with case-folding and whitespace normalization.
+      declare
+         --  SET { SEQUENCE { OID 2.5.4.3 (CN), PrintableString "Test CA" } }
+         DN_A : constant X509.Byte_Seq (0 .. 17) :=
+           (16#31#, 16#10#,
+            16#30#, 16#0E#,
+            16#06#, 16#03#, 16#55#, 16#04#, 16#03#,
+            16#13#, 16#07#, 16#54#, 16#65#, 16#73#, 16#74#, 16#20#, 16#43#, 16#41#);
+         --  SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String "  test   ca " } }
+         DN_B : constant X509.Byte_Seq (0 .. 22) :=
+           (16#31#, 16#15#,
+            16#30#, 16#13#,
+            16#06#, 16#03#, 16#55#, 16#04#, 16#03#,
+            16#0C#, 16#0C#,
+            16#20#, 16#20#, 16#74#, 16#65#, 16#73#, 16#74#,
+            16#20#, 16#20#, 16#20#, 16#63#, 16#61#, 16#20#);
+         --  SET { SEQUENCE { OID 2.5.4.3 (CN), PrintableString "Other CA" } }
+         DN_C : constant X509.Byte_Seq (0 .. 18) :=
+           (16#31#, 16#11#,
+            16#30#, 16#0F#,
+            16#06#, 16#03#, 16#55#, 16#04#, 16#03#,
+            16#13#, 16#08#, 16#4F#, 16#74#, 16#68#, 16#65#, 16#72#, 16#20#, 16#43#, 16#41#);
+      begin
+         Check (X509.DN_Spans_Equal (DN_A, (0, DN_A'Last, True),
+                                     DN_B, (0, DN_B'Last, True)),
+                "dn: PrintableString vs UTF8String case/space normalized equal");
+         Check (not X509.DN_Spans_Equal (DN_A, (0, DN_A'Last, True),
+                                         DN_C, (0, DN_C'Last, True)),
+                "dn: distinct CN values not equal");
+      end;
+
+      --  RFC 5280 5.2: CRL with duplicate extension OID (two cRLNumber
+      --  extensions) must be rejected by X509.CRL.Parse.
+      declare
+         --  Minimal v2 CRL with 1 cRLNumber extension vs 2 identical cRLNumber extensions.
+         --  AlgId: sha256WithRSAEncryption (1.2.840.113549.1.1.11) + NULL = 15 bytes
+         Alg : constant X509.Byte_Seq (0 .. 14) :=
+           (16#30#, 16#0D#,
+            16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0B#,
+            16#05#, 16#00#);
+         --  Issuer: SEQUENCE { SET { SEQUENCE { OID CN, PrintableString "A" } } } = 14 bytes
+         Iss : constant X509.Byte_Seq (0 .. 13) :=
+           (16#30#, 16#0C#, 16#31#, 16#0A#, 16#30#, 16#08#,
+            16#06#, 16#03#, 16#55#, 16#04#, 16#03#, 16#13#, 16#01#, 16#41#);
+         --  thisUpdate & nextUpdate UTCTime: 260909000000Z, 260916000000Z (15 bytes each)
+         T1 : constant X509.Byte_Seq (0 .. 14) :=
+           (16#17#, 16#0D#,
+            16#32#, 16#36#, 16#30#, 16#39#, 16#30#, 16#39#,
+            16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#5A#);
+         T2 : constant X509.Byte_Seq (0 .. 14) :=
+           (16#17#, 16#0D#,
+            16#32#, 16#36#, 16#30#, 16#39#, 16#31#, 16#36#,
+            16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#5A#);
+         --  Extension: cRLNumber (2.5.29.20 = 55 1D 14), value OCTET STRING { INTEGER 1 } = 12 bytes
+         Ext : constant X509.Byte_Seq (0 .. 11) :=
+           (16#30#, 16#0A#,
+            16#06#, 16#03#, 16#55#, 16#1D#, 16#14#,
+            16#04#, 16#03#, 16#02#, 16#01#, 16#01#);
+         --  SigValue BIT STRING (unused=0, 4 dummy bytes) = 7 bytes
+         Sig : constant X509.Byte_Seq (0 .. 6) :=
+           (16#03#, 16#05#, 16#00#, 16#01#, 16#02#, 16#03#, 16#04#);
+
+         function Make_CRL (Dup_Ext : Boolean) return X509.Byte_Seq is
+            Exts_Body_Len : constant X509.N32 :=
+              (if Dup_Ext then Ext'Length * 2 else Ext'Length);
+            --  [0] EXPLICIT { SEQUENCE { Exts } }
+            Exts_Tag_Len  : constant X509.N32 := 2 + 2 + Exts_Body_Len;
+            --  Version (3 bytes: 02 01 01) + Alg (15) + Iss (14) + T1 (15) + T2 (15) + Exts_Tag
+            TBS_Body_Len  : constant X509.N32 := 3 + Alg'Length + Iss'Length + T1'Length + T2'Length + Exts_Tag_Len;
+            TBS_Len       : constant X509.N32 := 2 + TBS_Body_Len;
+            Outer_Body    : constant X509.N32 := TBS_Len + Alg'Length + Sig'Length;
+            Out_DER       : X509.Byte_Seq (0 .. 2 + Outer_Body - 1) := (others => 0);
+            P             : X509.N32 := 0;
+            procedure Put (B : X509.Byte_Seq) is
+            begin
+               for K in B'Range loop
+                  Out_DER (P) := B (K);
+                  P := P + 1;
+               end loop;
+            end Put;
+         begin
+            Put ((16#30#, X509.Byte (Outer_Body)));
+            Put ((16#30#, X509.Byte (TBS_Body_Len)));
+            Put ((16#02#, 16#01#, 16#01#));
+            Put (Alg);
+            Put (Iss);
+            Put (T1);
+            Put (T2);
+            Put ((16#A0#, X509.Byte (2 + Exts_Body_Len)));
+            Put ((16#30#, X509.Byte (Exts_Body_Len)));
+            Put (Ext);
+            if Dup_Ext then
+               Put (Ext);
+            end if;
+            Put (Alg);
+            Put (Sig);
+            return Out_DER;
+         end Make_CRL;
+
+         V_One, V_Dup : X509.CRL.CRL_View;
+         OK_One, OK_Dup : Boolean;
+      begin
+         X509.CRL.Parse (Make_CRL (False), V_One, OK_One);
+         Check (OK_One, "crl: synthetic v2 CRL with single cRLNumber parses");
+         X509.CRL.Parse (Make_CRL (True), V_Dup, OK_Dup);
+         Check (not OK_Dup, "crl: duplicate extension OID rejected (RFC 5280 5.2)");
       end;
    end Test_OCSP_Failure_Status;
 

@@ -186,6 +186,9 @@ is
    --  id-pe-tlsfeature 1.3.6.1.5.5.7.1.24 (RFC 7633, "must-staple")
    OID_TLS_FEATURE : constant Byte_Seq (0 .. 7) :=
      (16#2B#, 16#06#, 16#01#, 16#05#, 16#05#, 16#07#, 16#01#, 16#18#);
+   --  id-pkix-ocsp-nocheck 1.3.6.1.5.5.7.48.1.5 (RFC 6960 4.2.2.2.1)
+   OID_OCSP_NOCHECK : constant Byte_Seq (0 .. 8) :=
+     (16#2B#, 16#06#, 16#01#, 16#05#, 16#05#, 16#07#, 16#30#, 16#01#, 16#05#);
    OID_AIA          : constant Byte_Seq (0 .. 7) :=
      (16#2B#, 16#06#, 16#01#, 16#05#, 16#05#, 16#07#, 16#01#, 16#01#);
    OID_SIA          : constant Byte_Seq (0 .. 7) :=

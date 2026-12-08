@@ -943,23 +943,20 @@ is
       OK := True;
    end Next_ATV;
 
-   function Issuer_Matches
-     (Cert       : Certificate;
-      Cert_DER   : Byte_Seq;
-      Issuer     : Certificate;
-      Issuer_DER : Byte_Seq) return Boolean
+   function DN_Spans_Equal
+     (A_DER : Byte_Seq;
+      A     : Span;
+      B_DER : Byte_Seq;
+      B     : Span) return Boolean
    is
-      Cert_Issuer : constant Span := Cert.S_Issuer_Raw;
-      Issuer_Subj : constant Span := Issuer.S_Subject_Raw;
-
-      --  RFC 5280 §7.1: case fold a single byte (A-Z -> a-z)
-
-
-
+      Cert_DER    : Byte_Seq renames A_DER;
+      Issuer_DER  : Byte_Seq renames B_DER;
+      Cert_Issuer : constant Span := A;
+      Issuer_Subj : constant Span := B;
 
       CI_Len : N32;
       IS_Len : N32;
-   begin  --  Issuer_Matches
+   begin  --  DN_Spans_Equal
       if not Cert_Issuer.Present or not Issuer_Subj.Present then
          return False;
       end if;
@@ -1100,7 +1097,14 @@ is
          --  Both exhausted = match; one exhausted = mismatch
          return P1 >= E1 and P2 >= E2;
       end;
-   end Issuer_Matches;
+   end DN_Spans_Equal;
+
+   function Issuer_Matches
+     (Cert       : Certificate;
+      Cert_DER   : Byte_Seq;
+      Issuer     : Certificate;
+      Issuer_DER : Byte_Seq) return Boolean
+   is (DN_Spans_Equal (Cert_DER, Cert.S_Issuer_Raw, Issuer_DER, Issuer.S_Subject_Raw));
 
    function Satisfies_Name_Constraints
      (Cert       : Certificate;

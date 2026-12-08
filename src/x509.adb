@@ -431,6 +431,13 @@ is
    ----------------------------------------------------------------------------
 
 
+   function DN_Spans_Equal
+     (A_DER : Byte_Seq;
+      A     : Span;
+      B_DER : Byte_Seq;
+      B     : Span) return Boolean
+   is (Names.DN_Spans_Equal (A_DER, A, B_DER, B));
+
    function Issuer_Matches
      (Cert       : Certificate;
       Cert_DER   : Byte_Seq;
@@ -493,6 +500,8 @@ is
      (Cert.EKU_Has_Precert_Signing);
    function Must_Staple (Cert : Certificate) return Boolean is
      (Cert.Requires_Staple);
+   function Has_OCSP_NoCheck (Cert : Certificate) return Boolean is
+     (Cert.Ext_OCSP_NoCheck);
    function Subject_Public_Key_Bits (Cert : Certificate) return Span is
      (Cert.S_SPKI_Bits);
    --  Issuer_Raw and Subject_Raw completed in x509.ads private section
