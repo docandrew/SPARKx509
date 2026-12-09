@@ -108,10 +108,12 @@ is
       if Pos > DER'Last then OK := False; return; end if;
       Parse_Length (DER, Pos, Ser_Len, OK);
       if not OK then return; end if;
-      if Ser_Len = 0 or else not Can_Read (DER, Pos, Ser_Len) then
+      if Ser_Len = 0 or else not Can_Read (DER, Pos, Ser_Len)
+        or else not Is_Minimal_DER_Integer (DER, Pos, Ser_Len)
+      then
          OK := False; return;
       end if;
-      Serial := (First => Pos, Last => Pos + Ser_Len - 1, Present => True);
+      Serial := Make_Span (DER, Pos, Ser_Len);
       Pos := Pos + Ser_Len;
       if Pos > Entry_End then OK := False; return; end if;
 
@@ -124,34 +126,63 @@ is
       --  crlEntryExtensions Extensions OPTIONAL
       if Pos < Entry_End then
          declare
-            Exts_Len : N32;
-            Exts_End : N32;
+            Max_Entry_Exts : constant := 16;
+            type Entry_OID_Array is array (1 .. Max_Entry_Exts) of Span;
+            Seen_OIDs  : Entry_OID_Array := (others => (0, 0, False));
+            Seen_Count : Natural range 0 .. Max_Entry_Exts := 0;
+            Exts_Len   : N32;
+            Exts_End   : N32;
          begin
             Parse_Sequence_Hdr (DER, Pos, Exts_Len, OK);
             if not OK then return; end if;
             Exts_End := Pos + Exts_Len;
-            if Exts_End /= Entry_End then OK := False; return; end if;
+            if Exts_End /= Entry_End or else Exts_Len = 0 then
+               OK := False; return;
+            end if;
 
             while OK and then Pos < Exts_End loop
                pragma Loop_Invariant (Pos <= DER'Last);
                pragma Loop_Invariant (Pos > Pos'Loop_Entry - 1);
                pragma Loop_Invariant (Exts_End = Entry_End);
+               pragma Loop_Invariant
+                 (for all K in 1 .. Seen_Count =>
+                    Span_In_Range (Seen_OIDs (K), DER'Last));
                pragma Loop_Variant (Increases => Pos);
                declare
                   OID_Start, OID_Len : N32;
                   Val_Start, Val_Len : N32;
                   Critical           : Boolean;
+                  Cur_OID            : Span;
                begin
                   Next_Extension (DER, Pos, OID_Start, OID_Len, Critical,
                                   Val_Start, Val_Len, OK);
                   if not OK then return; end if;
                   if Pos > Exts_End then OK := False; return; end if;
 
+                  Cur_OID := Make_Span (DER, OID_Start, OID_Len);
+                  for J in 1 .. Seen_Count loop
+                     pragma Loop_Invariant
+                       (for all K in 1 .. Seen_Count =>
+                          Span_In_Range (Seen_OIDs (K), DER'Last));
+                     if Spans_Equal (DER, Seen_OIDs (J), Cur_OID) then
+                        OK := False;
+                        return;
+                     end if;
+                  end loop;
+                  if Seen_Count = Max_Entry_Exts then
+                     OK := False;
+                     return;
+                  end if;
+                  Seen_Count := Seen_Count + 1;
+                  Seen_OIDs (Seen_Count) := Cur_OID;
+
                   if OID_Match (DER, OID_Start, OID_Len, OID_REASON_CODE) then
-                     --  CRLReason ::= ENUMERATED, single octet value
+                     --  CRLReason ::= ENUMERATED, single octet value (0..6, 8..10)
                      if Val_Len = 3
                        and then DER (Val_Start) = TAG_ENUMERATED
                        and then DER (Val_Start + 1) = 1
+                       and then DER (Val_Start + 2) <= 10
+                       and then DER (Val_Start + 2) /= 7
                      then
                         Has_Reason := True;
                         Reason := Natural (DER (Val_Start + 2));
@@ -226,21 +257,26 @@ is
             Parse_Length (DER, P, Len, OK);
             if not OK then return; end if;
             if not Can_Read (DER, P, Len) then OK := False; return; end if;
-            if Len = 1 then
-               Flag := DER (P) /= 0;
-            end if;
             case Tag is
                when 16#A0# =>
                   --  [0] EXPLICIT DistributionPointName: keep its TLV
                   Has_DP := True;
                   if Len > 0 then
-                     DP_Name := (First => P, Last => P + Len - 1, Present => True);
+                     DP_Name := Make_Span (DER, P, Len);
                   end if;
-               when 16#81# => Only_User := Flag;
-               when 16#82# => Only_CA := Flag;
+               when 16#81# | 16#82# | 16#84# | 16#85# =>
+                  --  IMPLICIT BOOLEAN: must be 1 canonical octet (0x00 or 0xFF)
+                  if Len /= 1 or else not Is_Canonical_DER_Boolean (DER (P)) then
+                     OK := False; return;
+                  end if;
+                  Flag := (DER (P) = 16#FF#);
+                  case Tag is
+                     when 16#81# => Only_User := Flag;
+                     when 16#82# => Only_CA   := Flag;
+                     when 16#84# => Indirect  := Flag;
+                     when others => Only_Attr := Flag;
+                  end case;
                when 16#83# => Reasons := True;
-               when 16#84# => Indirect := Flag;
-               when 16#85# => Only_Attr := Flag;
                when others => OK := False; return;
             end case;
             P := P + Len;
@@ -341,8 +377,7 @@ is
                end loop;
                if Seen_Count < Max_CRL_Exts then
                   Seen_Count := Seen_Count + 1;
-                  Seen_OIDs (Seen_Count) :=
-                    (First => OID_Start, Last => OID_Start + OID_Len - 1, Present => True);
+                  Seen_OIDs (Seen_Count) := Make_Span (DER, OID_Start, OID_Len);
                else
                   OK := False;
                   return;
@@ -370,8 +405,7 @@ is
                         if K_Len > 0 and then Can_Read (DER, P, K_Len)
                           and then P + K_Len <= A_End
                         then
-                           V.S_AKID := (First => P, Last => P + K_Len - 1,
-                                        Present => True);
+                           V.S_AKID := Make_Span (DER, P, K_Len);
                         end if;
                      end;
                   end if;
@@ -388,13 +422,14 @@ is
                   Parse_Length (DER, P, N_Len, OK);
                   if not OK then return; end if;
                   if N_Len = 0 or else not Can_Read (DER, P, N_Len)
+                    or else not Is_Minimal_DER_Integer (DER, P, N_Len)
+                    or else DER (P) >= 16#80#
                     or else P + N_Len /= Val_Start + Val_Len
                   then
                      OK := False; return;
                   end if;
                   V.Has_Number := True;
-                  V.S_CRL_Number := (First => P, Last => P + N_Len - 1,
-                                     Present => True);
+                  V.S_CRL_Number := Make_Span (DER, P, N_Len);
                   --  RFC 5280 5.2.3: cRLNumber MUST be non-critical
                   if Critical then
                      V.Bad_Ext := True;
@@ -506,7 +541,17 @@ is
          Alg_End := Pos + Alg_Len;
          if Pos >= Alg_End then return; end if;
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, Valid);
-         if not Valid then return; end if;
+         if not Valid or else Pos > Alg_End then return; end if;
+         if C.Sig_Algo = Algo_RSA_PSS then
+            declare
+               PSS_OK : Boolean;
+            begin
+               Parse_RSA_PSS_Params (DER, Pos, Alg_End, C.Sig_Algo, PSS_OK);
+               if not PSS_OK then
+                  return;
+               end if;
+            end;
+         end if;
          if Is_Post_Quantum_Algorithm (C.Sig_Algo) and then Pos /= Alg_End then
             return;
          end if;
@@ -610,7 +655,17 @@ is
          Alg_End := Pos + Alg_Len;
          if Pos >= Alg_End then return; end if;
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo_2, Valid);
-         if not Valid then return; end if;
+         if not Valid or else Pos > Alg_End then return; end if;
+         if C.Sig_Algo_2 = Algo_RSA_PSS then
+            declare
+               PSS_OK : Boolean;
+            begin
+               Parse_RSA_PSS_Params (DER, Pos, Alg_End, C.Sig_Algo_2, PSS_OK);
+               if not PSS_OK then
+                  return;
+               end if;
+            end;
+         end if;
          if Is_Post_Quantum_Algorithm (C.Sig_Algo_2) and then Pos /= Alg_End then
             return;
          end if;

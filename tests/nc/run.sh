@@ -66,6 +66,12 @@ leaf dot_other    ca_dot   "dot other"     "DNS:www.other.com"
 leaf dot_cn_sub   ca_dot   "host.example.com"
 leaf dot_cn_apex  ca_dot   "example.com"
 
+# Round 3 regression: >Max_SANs (16) SANs must all be checked against NameConstraints
+SANS_16="DNS:a1.example.com,DNS:a2.example.com,DNS:a3.example.com,DNS:a4.example.com,DNS:a5.example.com,DNS:a6.example.com,DNS:a7.example.com,DNS:a8.example.com,DNS:a9.example.com,DNS:a10.example.com,DNS:a11.example.com,DNS:a12.example.com,DNS:a13.example.com,DNS:a14.example.com,DNS:a15.example.com,DNS:a16.example.com"
+leaf san_17_ok    ca_plain "san 17 ok"    "${SANS_16},DNS:a17.example.com"
+leaf san_17_bad   ca_plain "san 17 bad"   "${SANS_16},DNS:evil.other.com"
+leaf san_17_excl  ca_plain "san 17 excl"  "${SANS_16},DNS:bad.example.com"
+
 (
   cd "$DIR"
   alr -n --no-tty build

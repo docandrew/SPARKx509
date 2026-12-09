@@ -12,16 +12,19 @@ is
       Org          :    out Span;
       Country      :    out Span;
       Bad_Encoding : in out Boolean;
+      Bad_DER      : in out Boolean;
       OK           : in out Boolean)
    with Pre => OK and DER'First = 0 and DER'Last < N32'Last
    is
-      End_Pos  : N32;
-      Set_Len  : N32;
-      Seq_Len  : N32;
-      OID_Len  : N32;
+      End_Pos   : N32;
+      Set_Len   : N32;
+      Set_End   : N32;
+      Seq_Len   : N32;
+      Seq_End   : N32;
+      OID_Len   : N32;
       OID_Start : N32;
-      Val_Len  : N32;
-      Str_Tag  : Byte;
+      Val_Len   : N32;
+      Str_Tag   : Byte;
    begin
       CN      := (0, 0, False);
       Org     := (0, 0, False);
@@ -34,82 +37,121 @@ is
       End_Pos := Pos + Name_Len;
 
       while OK and then Pos < End_Pos and then Pos <= DER'Last loop
-         --  Each RDN is a SET { SEQUENCE { OID, value } }
-         if DER (Pos) /= TAG_SET then Skip (DER, Pos, End_Pos - Pos, OK); exit; end if;
+         --  Each RDN is a non-empty SET of AttributeTypeAndValue SEQUENCEs
+         if DER (Pos) /= TAG_SET then
+            Bad_DER := True;
+            Pos := End_Pos;
+            exit;
+         end if;
          Pos := Pos + 1;
          if Pos > DER'Last then OK := False; return; end if;
          Parse_Length (DER, Pos, Set_Len, OK);
          if not OK then return; end if;
-
-         --  Inside SET: SEQUENCE
-         if Pos > DER'Last then
-            OK := False; return;
+         if Set_Len = 0 or else not Can_Read (DER, Pos, Set_Len)
+           or else Pos + Set_Len > End_Pos
+         then
+            Bad_DER := True;
+            Pos := End_Pos;
+            exit;
          end if;
-         if DER (Pos) /= TAG_SEQUENCE then
-            Skip (DER, Pos, Set_Len, OK);
-            if not OK then return; end if;
-         else
+         Set_End := Pos + Set_Len;
+
+         --  Walk EVERY ATV SEQUENCE inside the RDN SET (handles multi-valued RDNs)
+         while OK and then Pos < Set_End and then Pos <= DER'Last loop
+            if DER (Pos) /= TAG_SEQUENCE then
+               Bad_DER := True;
+               Pos := Set_End;
+               exit;
+            end if;
             Pos := Pos + 1;
             if Pos > DER'Last then OK := False; return; end if;
             Parse_Length (DER, Pos, Seq_Len, OK);
             if not OK then return; end if;
+            if Seq_Len = 0 or else not Can_Read (DER, Pos, Seq_Len)
+              or else Pos + Seq_Len > Set_End
+            then
+               Bad_DER := True;
+               Pos := Set_End;
+               exit;
+            end if;
+            Seq_End := Pos + Seq_Len;
 
             --  OID
-            if Pos > DER'Last then
-               OK := False; return;
-            end if;
-            if DER (Pos) /= TAG_OID then
-               Skip (DER, Pos, Seq_Len, OK);
-               if not OK then return; end if;
+            if Pos >= Seq_End or else Pos > DER'Last
+              or else DER (Pos) /= TAG_OID
+            then
+               Bad_DER := True;
+               Pos := Seq_End;
             else
                Pos := Pos + 1;
                if Pos > DER'Last then OK := False; return; end if;
                Parse_Length (DER, Pos, OID_Len, OK);
                if not OK then return; end if;
-               OID_Start := Pos;
-               Skip (DER, Pos, OID_Len, OK);
-               if not OK then return; end if;
-
-               --  Value (string type tag + length + value)
-               if Pos > DER'Last then OK := False; return; end if;
-               Str_Tag := DER (Pos);
-               Pos := Pos + 1;  --  skip string type tag
-
-               --  Check for T61String (0x14)
-               if Str_Tag = 16#14# then
-                  Bad_Encoding := True;
-               end if;
-
-               if Pos > DER'Last then OK := False; return; end if;
-               Parse_Length (DER, Pos, Val_Len, OK);
-               if not OK then return; end if;
-
-               --  Validate PrintableString charset
-               if Str_Tag = 16#13# and then Val_Len > 0
-                  and then Can_Read (DER, Pos, Val_Len)
+               if OID_Len = 0 or else not Can_Read (DER, Pos, OID_Len)
+                 or else Pos + OID_Len > Seq_End
                then
-                  for J in N32 range 0 .. Val_Len - 1 loop
-                     pragma Loop_Invariant (Pos + J <= DER'Last);
-                     if not Is_PrintableString_Char (DER (Pos + J)) then
+                  Bad_DER := True;
+                  Pos := Seq_End;
+               else
+                  if not Is_Canonical_DER_OID (DER, Pos, OID_Len) then
+                     Bad_DER := True;
+                  end if;
+                  OID_Start := Pos;
+                  Pos := Pos + OID_Len;
+
+                  --  Value (string type tag + length + value)
+                  if Pos >= Seq_End or else Pos > DER'Last then
+                     Bad_DER := True;
+                     Pos := Seq_End;
+                  else
+                     Str_Tag := DER (Pos);
+                     Pos := Pos + 1;
+
+                     --  Check for T61String (0x14)
+                     if Str_Tag = 16#14# then
                         Bad_Encoding := True;
                      end if;
-                  end loop;
-               end if;
 
-               --  Match OID and record the span
-               if Can_Read (DER, Pos, Val_Len) then
-                  if OID_Match (DER, OID_Start, OID_Len, OID_CN) then
-                     CN := (First => Pos, Last => Pos + Val_Len - 1, Present => True);
-                  elsif OID_Match (DER, OID_Start, OID_Len, OID_ORG) then
-                     Org := (First => Pos, Last => Pos + Val_Len - 1, Present => True);
-                  elsif OID_Match (DER, OID_Start, OID_Len, OID_COUNTRY) then
-                     Country := (First => Pos, Last => Pos + Val_Len - 1, Present => True);
+                     if Pos > DER'Last then OK := False; return; end if;
+                     Parse_Length (DER, Pos, Val_Len, OK);
+                     if not OK then return; end if;
+                     if not Can_Read (DER, Pos, Val_Len)
+                       or else Pos + Val_Len /= Seq_End
+                     then
+                        Bad_DER := True;
+                        Pos := Seq_End;
+                     else
+                        --  Validate PrintableString charset
+                        if Str_Tag = 16#13# and then Val_Len > 0 then
+                           for J in N32 range 0 .. Val_Len - 1 loop
+                              pragma Loop_Invariant (Pos + J <= DER'Last);
+                              if not Is_PrintableString_Char (DER (Pos + J)) then
+                                 Bad_Encoding := True;
+                              end if;
+                           end loop;
+                        end if;
+
+                        --  Match OID and record the span (only when non-empty)
+                        if Val_Len > 0 then
+                           if OID_Match (DER, OID_Start, OID_Len, OID_CN) then
+                              CN := (First => Pos, Last => Pos + Val_Len - 1,
+                                     Present => True);
+                           elsif OID_Match (DER, OID_Start, OID_Len, OID_ORG) then
+                              Org := (First => Pos, Last => Pos + Val_Len - 1,
+                                      Present => True);
+                           elsif OID_Match (DER, OID_Start, OID_Len, OID_COUNTRY) then
+                              Country := (First => Pos, Last => Pos + Val_Len - 1,
+                                          Present => True);
+                           end if;
+                        end if;
+
+                        Pos := Seq_End;
+                     end if;
                   end if;
                end if;
-
-               Skip (DER, Pos, Val_Len, OK);
             end if;
-         end if;
+         end loop;
+         Pos := Set_End;
       end loop;
    end Parse_Name;
 
@@ -155,36 +197,26 @@ is
 
    procedure Parse_Time_Value
      (DER  : in     Byte_Seq;
+      Tag  : in     Byte;
       Pos  : in out N32;
       Len  : in     N32;
       T    :    out Date_Time;
       OK   : in out Boolean)
+   with Pre  => OK and (Tag = TAG_UTCTIME or Tag = TAG_GENTIME),
+        Post => (if OK then Is_Valid_Date_Time (T))
    is
       Y, M, D, Hr, Mn, Sc : Natural;
       Bad : Boolean := False;
-
-      type Month_Days is array (1 .. 12) of Natural;
-      Max_Days : constant Month_Days :=
-        (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31);
    begin
       T := (others => 0);
 
-      if DER'First /= 0 or else (Len < 15 and then Len < 13) then
+      if DER'First /= 0 or else not Can_Read (DER, Pos, Len) then
          OK := False; return;
       end if;
-      if Pos > N32'Last - 15 then
-         OK := False; return;
-      end if;
-      --  Now Pos + 15 won't overflow
-      if Len >= 15 then
-         if Pos + 14 > DER'Last then OK := False; return; end if;
-      else
-         if Pos + 12 > DER'Last then OK := False; return; end if;
-      end if;
-      --  Now: Pos + Len - 1 <= DER'Last, Len >= 13, Off = 0
-      --  So Pos + Off + 12 <= DER'Last throughout
-
-      if Len >= 15 then
+      if Tag = TAG_GENTIME then
+         if Len < 15 or else Pos > N32'Last - 15 or else Pos + 14 > DER'Last then
+            OK := False; return;
+         end if;
          --  GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
          declare
             YH, YL : Natural;
@@ -199,6 +231,9 @@ is
          Safe_Two (DER (Pos + 10), DER (Pos + 11), Mn, Bad);
          Safe_Two (DER (Pos + 12), DER (Pos + 13), Sc, Bad);
       else
+         if Len < 13 or else Pos > N32'Last - 13 or else Pos + 12 > DER'Last then
+            OK := False; return;
+         end if;
          --  UTCTime: YYMMDDHHMMSSZ (13 bytes)
          Safe_Two (DER (Pos + 0),  DER (Pos + 1),  Y, Bad);
          if Y >= 50 then Y := 1900 + Y; else Y := 2000 + Y; end if;
@@ -211,13 +246,9 @@ is
 
       Pos := Pos + Len;
 
-      --  A syntactically present but semantically invalid time is a
-      --  parse failure. Until 2026-09 these returns left T all-zero with
-      --  OK untouched, so an invalid notBefore parsed as year 0 and was
-      --  accepted (notAfter happened to fail closed).
       if Bad then OK := False; return; end if;
       if M not in 1 .. 12 then OK := False; return; end if;
-      if D < 1 or else D > Max_Days (M) then OK := False; return; end if;
+      if D < 1 or else D > Days_In_Month (Y, M) then OK := False; return; end if;
       if Hr > 23 then OK := False; return; end if;
       if Mn > 59 then OK := False; return; end if;
       if Sc > 59 then OK := False; return; end if;
@@ -249,17 +280,41 @@ is
          Parse_Explicit_Tag (DER, Pos, TAG_VERSION, Len, Found, Valid);
          if not Valid then return; end if;
          if Found then
-            --  INTEGER inside the version tag
-            if Pos <= DER'Last and then DER (Pos) = TAG_INTEGER then
-               Pos := Pos + 1;
-               if Pos <= DER'Last then
-                  Parse_Length (DER, Pos, Len, Valid);
-                  if Valid and then Len = 1 and then Pos <= DER'Last then
-                     C.Cert_Version := Natural (DER (Pos)) + 1;
-                     Pos := Pos + 1;
-                  end if;
-               end if;
+            if not Can_Read (DER, Pos, Len) then
+               Valid := False; return;
             end if;
+            declare
+               Ver_End : constant N32 := Pos + Len;
+               V_Len   : N32;
+            begin
+               --  INTEGER inside the version tag
+               if Pos < Ver_End and then Pos <= DER'Last
+                 and then DER (Pos) = TAG_INTEGER
+               then
+                  Pos := Pos + 1;
+                  if Pos <= DER'Last then
+                     Parse_Length (DER, Pos, V_Len, Valid);
+                     if Valid and then V_Len = 1 and then Pos <= DER'Last
+                       and then Pos + 1 = Ver_End
+                     then
+                        if DER (Pos) > 2 then
+                           --  RFC 5280 4.1.2.1: only v1(0), v2(1), v3(2) exist
+                           C.Bad_DER := True;
+                        end if;
+                        C.Cert_Version := Natural (DER (Pos)) + 1;
+                        Pos := Ver_End;
+                     else
+                        C.Bad_DER := True;
+                        Pos := Ver_End;
+                     end if;
+                  else
+                     Valid := False; return;
+                  end if;
+               else
+                  C.Bad_DER := True;
+                  Pos := Ver_End;
+               end if;
+            end;
          else
             C.Cert_Version := 1;
          end if;
@@ -277,11 +332,16 @@ is
          Parse_Length (DER, Pos, Len, Valid);
          if not Valid then return; end if;
          Serial_Start := Pos;
-         if Len > 0 and then not Can_Read (DER, Pos, Len) then
+         if Len = 0 then
+            --  X.690 8.3.1: INTEGER must have at least one content octet
+            C.Bad_DER := True;
+            C.S_Serial := (0, 0, False);
+         elsif not Can_Read (DER, Pos, Len) then
             Valid := False; return;
+         else
+            C.S_Serial := (First => Serial_Start, Last => Serial_Start + Len - 1,
+                           Present => True);
          end if;
-         C.S_Serial := (First => Serial_Start, Last => Serial_Start + Len - 1,
-                         Present => Len > 0);
 
          --  RFC 5280 §4.1.2.2: Serial must be positive (high bit clear)
          --  and must not be all zeros.
@@ -334,33 +394,52 @@ is
 
    --  2. Parse TBS signature algorithm SEQUENCE { OID, params }
    procedure Parse_TBS_Sig_Algorithm
-     (DER   : in     Byte_Seq;
-      Pos   : in out N32;
-      C     : in out Certificate;
-      Valid : in out Boolean)
-   with Pre => DER'First = 0 and DER'Last < N32'Last
+     (DER     : in     Byte_Seq;
+      Pos     : in out N32;
+      C       : in out Certificate;
+      TBS_Alg :    out Span;
+      Valid   : in out Boolean)
+   with Pre  => DER'First = 0 and DER'Last < N32'Last,
+        Post => Span_In_Range (TBS_Alg, DER'Last)
    is
       Sig_Seq_Len : N32;
       Sig_Seq_End : N32;
    begin
+      TBS_Alg := (0, 0, False);
       if not Valid then return; end if;
       if Pos > DER'Last then Valid := False; return; end if;
       Parse_Sequence (DER, Pos, Sig_Seq_Len, Valid);
       if not Valid then return; end if;
-      if not Can_Read (DER, Pos, Sig_Seq_Len) then
+      if Sig_Seq_Len = 0 or else not Can_Read (DER, Pos, Sig_Seq_Len) then
          Valid := False; return;
       end if;
       Sig_Seq_End := Pos + Sig_Seq_Len;
+      TBS_Alg := (First => Pos, Last => Sig_Seq_End - 1, Present => True);
       if Pos <= DER'Last then
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, Valid);
-         --  RFC 9881 Section 2: ML-DSA AlgorithmIdentifier parameters MUST be absent.
-         if Valid and then Is_Post_Quantum_Algorithm (C.Sig_Algo)
-            and then Pos /= Sig_Seq_End
+         if not Valid or else Pos > Sig_Seq_End then
+            Valid := False; return;
+         end if;
+         if C.Sig_Algo = Algo_RSA_PSS then
+            declare
+               PSS_OK : Boolean;
+            begin
+               Parse_RSA_PSS_Params (DER, Pos, Sig_Seq_End, C.Sig_Algo, PSS_OK);
+               if not PSS_OK then
+                  C.Bad_DER := True;
+               end if;
+            end;
+         end if;
+         --  RFC 9881 Section 2 / RFC 8410 Section 3: ML-DSA and Ed25519
+         --  AlgorithmIdentifier parameters MUST be absent.
+         if (Is_Post_Quantum_Algorithm (C.Sig_Algo)
+             or else C.Sig_Algo = Algo_Ed25519)
+           and then Pos /= Sig_Seq_End
          then
             C.Bad_DER := True;
          end if;
       end if;
-      Pos := Sig_Seq_End;  --  skip any parameters
+      Pos := Sig_Seq_End;
    end Parse_TBS_Sig_Algorithm;
 
    --  3. Parse Validity SEQUENCE { notBefore, notAfter }
@@ -369,10 +448,15 @@ is
       Pos   : in out N32;
       C     : in out Certificate;
       Valid : in out Boolean)
-   with Pre => DER'First = 0 and DER'Last < N32'Last
+   with Pre  => DER'First = 0 and DER'Last < N32'Last,
+        Post => (if Valid then
+                   Is_Valid_Date_Time (C.Validity_Not_Before)
+                   and then Is_Valid_Date_Time (C.Validity_Not_After))
    is
-      T_Tag   : Byte;
-      T_Len   : N32;
+      T_Tag       : Byte;
+      T_Len       : N32;
+      Val_Seq_Len : N32;
+      Val_Seq_End : N32;
 
       --  RFC 5280 §4.1.2.5 time format checks on a single time field.
       procedure Check_Time_Format
@@ -382,31 +466,35 @@ is
          DT      : Date_Time)
       is
       begin
+         if (Tag = TAG_UTCTIME and then T_Ln /= 13)
+           or else (Tag = TAG_GENTIME and then T_Ln /= 15)
+         then
+            C.Bad_Time_Format := True;
+         end if;
          if T_Ln = 0 or else DER'First /= 0
             or else T_Start > DER'Last
             or else DER'Last - T_Start < T_Ln - 1
          then
             return;
          end if;
-         --  Now: T_Start + T_Ln - 1 <= DER'Last
          declare
             Last_Pos : constant N32 := T_Start + T_Ln - 1;
          begin
-         pragma Assert (Last_Pos <= DER'Last);
-         --  Must end in 'Z' (0x5A)
-         if DER (Last_Pos) /= 16#5A# then
-            C.Bad_Time_Format := True;
-         end if;
-         --  GeneralizedTime must NOT have fractional seconds ('.' = 0x2E)
-         if Tag = TAG_GENTIME and then T_Ln > 14 then
-            for P in N32 range T_Start + 14 .. Last_Pos loop
-               pragma Loop_Invariant (P <= Last_Pos);
-               pragma Loop_Invariant (Last_Pos <= DER'Last);
-               if DER (P) = 16#2E# then
-                  C.Bad_Time_Format := True;
-               end if;
-            end loop;
-         end if;
+            pragma Assert (Last_Pos <= DER'Last);
+            --  Must end in 'Z' (0x5A)
+            if DER (Last_Pos) /= 16#5A# then
+               C.Bad_Time_Format := True;
+            end if;
+            --  GeneralizedTime must NOT have fractional seconds ('.' = 0x2E)
+            if Tag = TAG_GENTIME and then T_Ln > 14 then
+               for P in N32 range T_Start + 14 .. Last_Pos loop
+                  pragma Loop_Invariant (P <= Last_Pos);
+                  pragma Loop_Invariant (Last_Pos <= DER'Last);
+                  if DER (P) = 16#2E# then
+                     C.Bad_Time_Format := True;
+                  end if;
+               end loop;
+            end if;
          end;
          --  Dates with year >= 2050 must use GeneralizedTime
          if Tag = TAG_UTCTIME and then DT.Year >= 2050 then
@@ -422,67 +510,69 @@ is
       if not Valid then return; end if;
       if Pos > DER'Last then Valid := False; return; end if;
 
-      Enter_Sequence (DER, Pos, Valid);
-      if not Valid then return; end if;
+      Parse_Sequence (DER, Pos, Val_Seq_Len, Valid);
+      if not Valid or else not Can_Read (DER, Pos, Val_Seq_Len) then
+         Valid := False; return;
+      end if;
+      Val_Seq_End := Pos + Val_Seq_Len;
 
       --  notBefore
-      if Pos <= DER'Last then
-         T_Tag := DER (Pos);
-         if T_Tag = TAG_UTCTIME or T_Tag = TAG_GENTIME then
-            Pos := Pos + 1;
-            if Pos <= DER'Last then
-               Parse_Length (DER, Pos, T_Len, Valid);
-               if Valid then
-                  declare
-                     Time_Start : constant N32 := Pos;
-                     Time_Len   : constant N32 := T_Len;
-                     Saved_Tag  : constant Byte := T_Tag;
-                  begin
-                     Parse_Time_Value (DER, Pos, T_Len,
-                                       C.Validity_Not_Before, Valid);
-                     if Valid then
-                        declare
-                           DT_Copy : constant Date_Time :=
-                             C.Validity_Not_Before;
-                        begin
-                           Check_Time_Format (Saved_Tag, Time_Start,
-                                              Time_Len, DT_Copy);
-                        end;
-                     end if;
-                  end;
-               end if;
-            end if;
-         end if;
+      if Pos >= Val_Seq_End or else Pos > DER'Last then
+         Valid := False; return;
       end if;
+      T_Tag := DER (Pos);
+      if T_Tag /= TAG_UTCTIME and then T_Tag /= TAG_GENTIME then
+         Valid := False; return;
+      end if;
+      Pos := Pos + 1;
+      if Pos > DER'Last then Valid := False; return; end if;
+      Parse_Length (DER, Pos, T_Len, Valid);
+      if not Valid then return; end if;
+      declare
+         Time_Start : constant N32 := Pos;
+         Time_Len   : constant N32 := T_Len;
+         Saved_Tag  : constant Byte := T_Tag;
+      begin
+         Parse_Time_Value (DER, Saved_Tag, Pos, T_Len,
+                           C.Validity_Not_Before, Valid);
+         if not Valid then return; end if;
+         declare
+            DT_Copy : constant Date_Time := C.Validity_Not_Before;
+         begin
+            Check_Time_Format (Saved_Tag, Time_Start, Time_Len, DT_Copy);
+         end;
+      end;
 
       --  notAfter
-      if Valid and then Pos <= DER'Last then
-         T_Tag := DER (Pos);
-         if T_Tag = TAG_UTCTIME or T_Tag = TAG_GENTIME then
-            Pos := Pos + 1;
-            if Pos <= DER'Last then
-               Parse_Length (DER, Pos, T_Len, Valid);
-               if Valid then
-                  declare
-                     Time_Start : constant N32 := Pos;
-                     Time_Len   : constant N32 := T_Len;
-                     Saved_Tag  : constant Byte := T_Tag;
-                  begin
-                     Parse_Time_Value (DER, Pos, T_Len,
-                                       C.Validity_Not_After, Valid);
-                     if Valid then
-                        declare
-                           DT_Copy : constant Date_Time :=
-                             C.Validity_Not_After;
-                        begin
-                           Check_Time_Format (Saved_Tag, Time_Start,
-                                              Time_Len, DT_Copy);
-                        end;
-                     end if;
-                  end;
-               end if;
-            end if;
-         end if;
+      if Pos >= Val_Seq_End or else Pos > DER'Last then
+         Valid := False; return;
+      end if;
+      T_Tag := DER (Pos);
+      if T_Tag /= TAG_UTCTIME and then T_Tag /= TAG_GENTIME then
+         Valid := False; return;
+      end if;
+      Pos := Pos + 1;
+      if Pos > DER'Last then Valid := False; return; end if;
+      Parse_Length (DER, Pos, T_Len, Valid);
+      if not Valid then return; end if;
+      declare
+         Time_Start : constant N32 := Pos;
+         Time_Len   : constant N32 := T_Len;
+         Saved_Tag  : constant Byte := T_Tag;
+      begin
+         Parse_Time_Value (DER, Saved_Tag, Pos, T_Len,
+                           C.Validity_Not_After, Valid);
+         if not Valid then return; end if;
+         declare
+            DT_Copy : constant Date_Time := C.Validity_Not_After;
+         begin
+            Check_Time_Format (Saved_Tag, Time_Start, Time_Len, DT_Copy);
+         end;
+      end;
+
+      if Pos /= Val_Seq_End then
+         C.Bad_DER := True;
+         Pos := Val_Seq_End;
       end if;
    end Parse_Validity;
 
@@ -600,6 +690,10 @@ is
       end if;
 
       if PK_Algo_ID = Algo_RSA then
+         --  Byte-aligned RSA SPKI must have 0 unused bits
+         if Unused_Bits /= 0 then
+            C.Bad_DER := True;
+         end if;
          --  RSA key: BIT STRING contains SEQUENCE { modulus INTEGER, exponent INTEGER }
          if Pos <= DER'Last and then DER (Pos) = TAG_SEQUENCE then
             declare
@@ -612,6 +706,9 @@ is
                   if Pos <= DER'Last then
                      Parse_Length (DER, Pos, Mod_Len, Valid);
                      if Valid then
+                        if Mod_Len = 0 then
+                           C.Bad_PubKey := True;
+                        end if;
                         --  RFC 5280: RSA modulus must be positive
                         --  Check before stripping the leading zero byte
                         if Mod_Len > 0 and then Pos <= DER'Last
@@ -634,10 +731,15 @@ is
                            Pos := Pos + 1;
                            Mod_Len := Mod_Len - 1;
                         end if;
+                        if Mod_Len = 0 or else Mod_Len > Max_PK_Bytes then
+                           C.Bad_PubKey := True;
+                        end if;
                         Copy_Bytes (DER, Pos, Mod_Len, C.PK_Buf, C.PK_Buf_Len);
                         Skip (DER, Pos, Mod_Len, Valid);
                      end if;
                   end if;
+               else
+                  C.Bad_PubKey := True;
                end if;
                --  Exponent INTEGER
                if Valid and then Pos <= DER'Last and then DER (Pos) = TAG_INTEGER then
@@ -703,17 +805,26 @@ is
                         pragma Warnings (Off, """Pos"" is set by ""Skip"" but not used");
                         Skip (DER, Pos, Exp_Len, Valid);
                         pragma Warnings (On, """Pos"" is set by ""Skip"" but not used");
+                     else
+                        C.Bad_PubKey := True;
                      end if;
                   end if;
+               else
+                  C.Bad_PubKey := True;
                end if;
             end;
          else
+            C.Bad_PubKey := True;
             pragma Warnings (Off, """Pos"" is set by ""Skip"" but not used");
             Skip (DER, Pos, BStr_Len, Valid);
             pragma Warnings (On, """Pos"" is set by ""Skip"" but not used");
          end if;
       else
          --  EC / Ed25519 / ML-DSA: raw key bytes in BIT STRING
+         --  All supported non-RSA SPKI encodings are byte-aligned (Unused_Bits = 0).
+         if PK_Algo_ID /= Algo_Unknown and then Unused_Bits /= 0 then
+            C.Bad_DER := True;
+         end if;
          if PK_Algo_ID = Algo_ML_DSA_44
             and then (Unused_Bits /= 0 or else BStr_Len /= 1312)
          then
@@ -724,6 +835,20 @@ is
             C.Bad_PubKey := True;
          elsif PK_Algo_ID = Algo_ML_DSA_87
             and then (Unused_Bits /= 0 or else BStr_Len /= 2592)
+         then
+            C.Bad_PubKey := True;
+         elsif PK_Algo_ID = Algo_EC_P256
+            and then (BStr_Len /= 65 or else Pos > DER'Last
+                      or else DER (Pos) /= 16#04#)
+         then
+            C.Bad_PubKey := True;
+         elsif PK_Algo_ID = Algo_EC_P384
+            and then (BStr_Len /= 97 or else Pos > DER'Last
+                      or else DER (Pos) /= 16#04#)
+         then
+            C.Bad_PubKey := True;
+         elsif PK_Algo_ID in Algo_EC_Ed25519 | Algo_Ed25519
+            and then BStr_Len /= 32
          then
             C.Bad_PubKey := True;
          end if;
@@ -754,11 +879,14 @@ is
       if Pos <= DER'Last and then C.S_TBS.Present
          and then Pos <= C.S_TBS.Last
       then
-         --  issuerUniqueID: tag 0xA1 (constructed) or 0x81 (primitive)
+         --  issuerUniqueID: IMPLICIT BIT STRING MUST be primitive (0x81) in DER
          if Pos <= DER'Last and then
             (DER (Pos) = 16#A1# or DER (Pos) = 16#81#)
          then
             C.Has_Unique_ID := True;
+            if DER (Pos) = 16#A1# then
+               C.Bad_DER := True;
+            end if;
             --  Validate BIT STRING content
             declare
                Save_Pos : constant N32 := Pos;
@@ -767,34 +895,8 @@ is
                Pos := Pos + 1;
                if Pos <= DER'Last then
                   Parse_Length (DER, Pos, Uid_Len, Valid);
-                  if Valid and then Uid_Len > 0
-                     and then Pos <= DER'Last
-                  then
-                     --  Check for SEQUENCE (invalid for BIT STRING)
-                     if DER (Pos) = 16#30# then
-                        C.Bad_DER := True;
-                     end if;
-                     --  Check BIT STRING trailing bits
-                     if Uid_Len >= 2 then
-                        declare
-                           UB : constant Byte := DER (Pos);
-                        begin
-                           if UB > 0 and then UB <= 7
-                              and then Can_Read (DER, Pos, Uid_Len)
-                           then
-                              declare
-                                 Last_B : constant Byte :=
-                                   DER (Pos + Uid_Len - 1);
-                                 Mask2  : constant Byte :=
-                                   Shift_Left (1, Natural (UB)) - 1;
-                              begin
-                                 if (Last_B and Mask2) /= 0 then
-                                    C.Bad_DER := True;
-                                 end if;
-                              end;
-                           end if;
-                        end;
-                     end if;
+                  if not Valid or else not Is_Valid_DER_BitString_Content (DER, Pos, Uid_Len) then
+                     C.Bad_DER := True;
                   end if;
                end if;
                Pos := Save_Pos;
@@ -802,12 +904,15 @@ is
             end;
             Skip_TLV (DER, Pos, Valid);
          end if;
-         --  subjectUniqueID: tag 0xA2 (constructed) or 0x82 (primitive)
+         --  subjectUniqueID: IMPLICIT BIT STRING MUST be primitive (0x82) in DER
          if Valid and then Pos <= DER'Last
             and then Pos <= C.S_TBS.Last
             and then (DER (Pos) = 16#A2# or DER (Pos) = 16#82#)
          then
             C.Has_Unique_ID := True;
+            if DER (Pos) = 16#A2# then
+               C.Bad_DER := True;
+            end if;
             --  Validate BIT STRING content
             declare
                Save_Pos : constant N32 := Pos;
@@ -816,34 +921,8 @@ is
                Pos := Pos + 1;
                if Pos <= DER'Last then
                   Parse_Length (DER, Pos, Uid_Len, Valid);
-                  if Valid and then Uid_Len > 0
-                     and then Pos <= DER'Last
-                  then
-                     --  Check for SEQUENCE (invalid for BIT STRING)
-                     if DER (Pos) = 16#30# then
-                        C.Bad_DER := True;
-                     end if;
-                     --  Check BIT STRING trailing bits
-                     if Uid_Len >= 2 then
-                        declare
-                           UB : constant Byte := DER (Pos);
-                        begin
-                           if UB > 0 and then UB <= 7
-                              and then Can_Read (DER, Pos, Uid_Len)
-                           then
-                              declare
-                                 Last_B : constant Byte :=
-                                   DER (Pos + Uid_Len - 1);
-                                 Mask2  : constant Byte :=
-                                   Shift_Left (1, Natural (UB)) - 1;
-                              begin
-                                 if (Last_B and Mask2) /= 0 then
-                                    C.Bad_DER := True;
-                                 end if;
-                              end;
-                           end if;
-                        end;
-                     end if;
+                  if not Valid or else not Is_Valid_DER_BitString_Content (DER, Pos, Uid_Len) then
+                     C.Bad_DER := True;
                   end if;
                end if;
                Pos := Save_Pos;
@@ -872,7 +951,6 @@ is
       Inner_End : N32;
    begin
       if not Valid then return; end if;
-      pragma Unreferenced (Val_Len);
       --  SAN noncrit + empty subject check
       if not Is_Critical
          and then not C.Has_Subject
@@ -897,13 +975,17 @@ is
             Can_Read (DER, P, Inner_Len)
          then
             Inner_End := P + Inner_Len;
+            if Inner_End /= Pos + Val_Len then
+               C.Bad_DER := True;
+            end if;
             --  Store the full SAN extension value span for
-            --  Matches_Hostname to iterate all SANs from DER
-            --  (handles certs with > Max_SANs entries).
-            C.SAN_Ext_Value := (First => P, Last => Inner_End - 1,
-                                Present => Inner_Len > 0);
-            --  RFC 5280 4.2.1.6: empty SAN
-            if Inner_Len = 0 then
+            --  Matches_Hostname and Satisfies_Name_Constraints to iterate
+            --  all SANs from DER (handles certs with > Max_SANs entries).
+            if Inner_Len > 0 then
+               C.SAN_Ext_Value := (First => P, Last => Inner_End - 1,
+                                   Present => True);
+            else
+               C.SAN_Ext_Value := (0, 0, False);
                C.Bad_SAN := True;
             end if;
             declare
@@ -935,11 +1017,13 @@ is
                         (DER, P, GN_Len)
                         and then GN_Len - 1 <= DER'Last - P
                      then
-                        --  Leading dot is invalid
-                        if DER (P) = 16#2E# then
+                        --  Leading or trailing dot is invalid
+                        if DER (P) = 16#2E#
+                          or else DER (P + GN_Len - 1) = 16#2E#
+                        then
                            C.Bad_SAN := True;
                         end if;
-                        --  Validate DNS chars
+                        --  Validate DNS chars and reject consecutive dots ("..")
                         for J in N32 range
                            0 .. GN_Len - 1
                         loop
@@ -956,6 +1040,11 @@ is
                                | 16#2D#            --  '-'
                                | 16#2E#            --  '.'
                                | 16#2A#)           --  '*'
+                              then
+                                 C.Bad_SAN := True;
+                              end if;
+                              if Ch = 16#2E# and then J > 0
+                                and then DER (P + J - 1) = 16#2E#
                               then
                                  C.Bad_SAN := True;
                               end if;
@@ -1090,6 +1179,9 @@ is
                   elsif GN_Tag = GN_OTHER_NAME then
                      --  otherName
                      C.SAN_Has_Other_Name := True;
+                     if GN_Len = 0 then
+                        C.Bad_SAN := True;
+                     end if;
 
                   elsif GN_Tag in
                      GN_X400_ADDRESS
@@ -1097,8 +1189,10 @@ is
                      | GN_EDI_NAME     --  ediPartyName
                      | GN_REGISTERED_ID
                   then
-                     --  Other known tags
-                     null;
+                     --  Other known tags (must be non-empty)
+                     if GN_Len = 0 then
+                        C.Bad_SAN := True;
+                     end if;
 
                   else
                      --  Unrecognized SAN tag
@@ -1108,6 +1202,9 @@ is
                   Skip (DER, P, GN_Len, Valid);
                end;
             end loop;
+            if Valid and then P /= Inner_End then
+               C.Bad_DER := True;
+            end if;
             --  Note: SANs with only non-DNS names
             --  (e.g. email-only) are valid per RFC 5280
             end;
@@ -1129,109 +1226,113 @@ is
       Inner_End : N32;
    begin
       if not Valid then return; end if;
-      pragma Unreferenced (Val_Len);
       C.Ext_Basic_Crit := Is_Critical;
       --  Basic Constraints: SEQUENCE {
       --    BOOLEAN (isCA)?, INTEGER (pathLen)? }
-      if P <= DER'Last
-         and then DER (P) = TAG_SEQUENCE
-      then
-         Parse_Sequence (DER, P, Inner_Len, Valid);
-         if Valid and then Inner_Len > 0
-            and then Can_Read (DER, P, Inner_Len)
+      if P > DER'Last or else DER (P) /= TAG_SEQUENCE then
+         C.Bad_DER := True;
+         return;
+      end if;
+      Parse_Sequence (DER, P, Inner_Len, Valid);
+      if not Valid or else not Can_Read (DER, P, Inner_Len) then
+         return;
+      end if;
+      Inner_End := P + Inner_Len;
+      if Inner_End /= Pos + Val_Len then
+         C.Bad_DER := True;
+      end if;
+      if Inner_Len > 0 then
+         --  Optional isCA BOOLEAN
+         if P < Inner_End
+            and then P <= DER'Last
+            and then DER (P) = TAG_BOOLEAN
          then
-            Inner_End := P + Inner_Len;
-            --  Optional isCA BOOLEAN
-            if P < Inner_End
-               and then P <= DER'Last
-               and then DER (P) = TAG_BOOLEAN
-            then
-               P := P + 1;
-               if P > DER'Last then
-                  Valid := False;
-               else
-                  declare
-                     B_Len : N32;
-                  begin
-                     Parse_Length
-                       (DER, P, B_Len, Valid);
-                     if Valid and then B_Len = 1
-                        and then P <= DER'Last
-                     then
-                        C.Ext_Is_CA :=
-                          DER (P) /= 0;
-                        P := P + 1;
-                     elsif Valid then
-                        Skip
-                          (DER, P, B_Len, Valid);
+            P := P + 1;
+            if P > DER'Last then
+               Valid := False;
+            else
+               declare
+                  B_Len : N32;
+               begin
+                  Parse_Length (DER, P, B_Len, Valid);
+                  if Valid and then B_Len = 1
+                     and then P <= DER'Last
+                     and then P + 1 <= Inner_End
+                  then
+                     if not Is_Canonical_DER_Boolean (DER (P)) then
+                        C.Bad_DER := True;
                      end if;
-                  end;
-               end if;
+                     C.Ext_Is_CA := DER (P) /= 0;
+                     P := P + 1;
+                  elsif Valid then
+                     C.Bad_DER := True;
+                     Skip (DER, P, B_Len, Valid);
+                  end if;
+               end;
             end if;
-            --  Optional pathLen INTEGER
-            if Valid and then P < Inner_End
-               and then P <= DER'Last
-               and then DER (P) = TAG_INTEGER
-            then
-               P := P + 1;
-               if P <= DER'Last then
-                  declare
-                     PL_Len : N32;
-                  begin
-                     Parse_Length
-                       (DER, P, PL_Len, Valid);
-                     --  Decode a small unsigned-INTEGER pathLen.
-                     --  DER (X.690) encodes INTEGER as two's-complement
-                     --  big-endian; a positive value with high bit set
-                     --  in the leading byte requires a leading 0x00.
-                     --  We cap PL_Len at 3 (max 16-bit meaningful value
-                     --  with sign byte) and reject anything larger.
-                     --  pathLen values > 255 are nonsensical for
-                     --  certificate chain depth, so a small cap is safe.
-                     if Valid and then PL_Len in 1 .. 3
-                        and then P <= DER'Last
-                        and then PL_Len - 1 <= DER'Last - P
+         end if;
+         --  Optional pathLen INTEGER
+         if Valid and then P < Inner_End
+            and then P <= DER'Last
+            and then DER (P) = TAG_INTEGER
+         then
+            P := P + 1;
+            if P > DER'Last then
+               Valid := False;
+            else
+               declare
+                  PL_Len : N32;
+               begin
+                  Parse_Length (DER, P, PL_Len, Valid);
+                  if Valid then
+                     if PL_Len = 0 or else not Can_Read (DER, P, PL_Len)
+                       or else P + PL_Len > Inner_End
                      then
+                        C.Bad_DER := True;
+                        C.Bad_Ext_Content := True;
+                     elsif not Is_Minimal_DER_Integer (DER, P, PL_Len) then
+                        C.Bad_DER := True;
+                        C.Bad_Ext_Content := True;
+                     elsif DER (P) >= 16#80# or else PL_Len > 3 then
+                        --  RFC 5280 4.2.1.9: negative or absurd pathLen MUST be rejected
+                        C.Bad_DER := True;
+                        C.Bad_Ext_Content := True;
+                     else
                         declare
                            PL_Val : Natural := 0;
-                           Sign_Bit : constant Byte := DER (P) and 16#80#;
                         begin
-                           if Sign_Bit /= 0 then
-                              --  Negative or out-of-range: reject.
-                              C.Ext_Has_Path_Len := False;
+                           for I in N32 range 0 .. PL_Len - 1 loop
+                              pragma Loop_Invariant (PL_Val <= 1025);
+                              pragma Loop_Invariant (P + PL_Len - 1 <= DER'Last);
+                              declare
+                                 B : constant Natural := Natural (DER (P + I));
+                              begin
+                                 if PL_Val <= 3 then
+                                    PL_Val := PL_Val * 256 + B;
+                                 elsif PL_Val = 4 and then B = 0 then
+                                    PL_Val := 1024;
+                                 else
+                                    PL_Val := 1025;
+                                 end if;
+                              end;
+                              exit when PL_Val = 1025;
+                           end loop;
+                           if PL_Val <= 1024 then
+                              C.Ext_Has_Path_Len := True;
+                              C.Ext_Path_Len := PL_Val;
                            else
-                              for I in N32 range 0 .. PL_Len - 1 loop
-                                 pragma Loop_Invariant (PL_Val <= 1025);
-                                 pragma Loop_Invariant
-                                   (P + PL_Len - 1 <= DER'Last);
-                                 declare
-                                    B : constant Natural :=
-                                      Natural (DER (P + I));
-                                 begin
-                                    if PL_Val <= 3 then
-                                       PL_Val := PL_Val * 256 + B;
-                                    elsif PL_Val = 4 and then B = 0 then
-                                       PL_Val := 1024;
-                                    else
-                                       PL_Val := 1025;
-                                    end if;
-                                 end;
-                                 exit when PL_Val = 1025;  -- saturate
-                              end loop;
-                              if PL_Val <= 1024 then
-                                 C.Ext_Has_Path_Len := True;
-                                 C.Ext_Path_Len := PL_Val;
-                              end if;
+                              C.Bad_Ext_Content := True;
                            end if;
                         end;
-                        pragma Warnings (Off, """P"" is set by ""Skip"" but not used");
-                        Skip
-                          (DER, P, PL_Len, Valid);
-                        pragma Warnings (On, """P"" is set by ""Skip"" but not used");
                      end if;
-                  end;
-               end if;
+                     Skip (DER, P, PL_Len, Valid);
+                  end if;
+               end;
             end if;
+         end if;
+         --  Reject trailing garbage inside BasicConstraints SEQUENCE
+         if Valid and then P /= Inner_End then
+            C.Bad_DER := True;
          end if;
       end if;
    end Parse_Ext_Basic_Constraints;
@@ -1248,107 +1349,74 @@ is
       P : N32 := Pos;
    begin
       if not Valid then return; end if;
-      pragma Unreferenced (Val_Len);
       C.Ext_Key_Usage_Crit := Is_Critical;
       --  Key Usage: BIT STRING
-      if P <= DER'Last
-         and then DER (P) = TAG_BITSTRING
-      then
+      if P > DER'Last or else DER (P) /= TAG_BITSTRING then
+         C.Bad_DER := True;
+         return;
+      end if;
+      P := P + 1;
+      if P > DER'Last then
+         Valid := False;
+         return;
+      end if;
+      declare
+         BS_Len      : N32;
+         Unused_Bits : Byte;
+      begin
+         Parse_Length (DER, P, BS_Len, Valid);
+         if not Valid then return; end if;
+         if BS_Len = 0 or else not Can_Read (DER, P, BS_Len)
+           or else P + BS_Len /= Pos + Val_Len
+         then
+            C.Bad_DER := True;
+            return;
+         end if;
+         Unused_Bits := DER (P);
+         if not Is_Valid_DER_BitString_Content (DER, P, BS_Len) then
+            C.Bad_DER := True;
+         end if;
          P := P + 1;
-         if P > DER'Last then
-            Valid := False;
-         else
+         BS_Len := BS_Len - 1;
+         C.Ext_Has_Key_Usage := True;
+         if BS_Len >= 1 and then P <= DER'Last then
+            --  First byte of key usage bits
+            C.Ext_Key_Usage := Unsigned_16 (DER (P)) * 256;
+            if BS_Len >= 2 and then P + 1 <= DER'Last then
+               C.Ext_Key_Usage :=
+                 C.Ext_Key_Usage or Unsigned_16 (DER (P + 1));
+            end if;
+            if BS_Len > 2 then
+               --  More than 2 octets implies bits beyond bit 15
+               --  (undefined KeyUsage bits); mark bit 15 so
+               --  strict validators (RFC 9881 §5) reject it.
+               C.Ext_Key_Usage := C.Ext_Key_Usage or 16#0001#;
+            end if;
+         end if;
+         --  RFC 5280 4.2.1.3: KU with no bits set is invalid
+         if C.Ext_Key_Usage = 0 then
+            C.Empty_Key_Usage := True;
+         end if;
+         --  X.690 §11.2.2: DER named bit list trailing zero bits MUST be removed.
+         if BS_Len >= 1 and then Unused_Bits <= 7
+           and then Can_Read (DER, P, BS_Len)
+         then
             declare
-               BS_Len      : N32;
-               Unused_Bits : Byte;
+               Last_Byte : constant Byte := DER (P + BS_Len - 1);
+               Lowest_Used_Bit : constant Byte :=
+                 Shift_Left (1, Natural (Unused_Bits));
             begin
-               Parse_Length
-                 (DER, P, BS_Len, Valid);
-               if Valid and then BS_Len >= 1
-                  and then P <= DER'Last
-                  and then Can_Read
-                     (DER, P, BS_Len)
+               if BS_Len >= 2 and then Last_Byte = 0 then
+                  C.Bad_DER := True;
+               end if;
+               if Last_Byte /= 0
+                 and then (Last_Byte and Lowest_Used_Bit) = 0
                then
-                  Unused_Bits := DER (P);
-                  P := P + 1;
-                  BS_Len := BS_Len - 1;
-                  C.Ext_Has_Key_Usage := True;
-                  if BS_Len >= 1 then
-                     --  First byte of key usage bits
-                     if P <= DER'Last then
-                        C.Ext_Key_Usage :=
-                          Unsigned_16 (DER (P))
-                          * 256;
-                        if BS_Len >= 2
-                           and then P + 1 <=
-                              DER'Last
-                        then
-                           C.Ext_Key_Usage :=
-                             C.Ext_Key_Usage or
-                             Unsigned_16
-                               (DER (P + 1));
-                        end if;
-                        if BS_Len > 2 then
-                           --  More than 2 octets implies bits beyond bit 15
-                           --  (undefined KeyUsage bits); mark bit 15 so
-                           --  strict validators (RFC 9881 §5) reject it.
-                           C.Ext_Key_Usage := C.Ext_Key_Usage or 16#0001#;
-                        end if;
-                     end if;
-                  end if;
-                  --  RFC 5280 4.2.1.3: KU with
-                  --  no bits set is invalid
-                  --  (includes BS_Len=0: only
-                  --  unused-bits byte, no value)
-                  if C.Ext_Key_Usage = 0 then
-                     C.Empty_Key_Usage := True;
-                  end if;
-                  --  X.690 §11.2.2: DER BIT STRING
-                  --  trailing zero bits must be removed.
-                  if BS_Len >= 1 then
-                     declare
-                        Last_Byte : Byte := 0;
-                     begin
-                        if BS_Len = 1
-                           and then P <= DER'Last
-                        then
-                           Last_Byte := DER (P);
-                        elsif BS_Len >= 2
-                           and then P + BS_Len - 1 <=
-                              DER'Last
-                        then
-                           Last_Byte :=
-                             DER (P + BS_Len - 1);
-                        end if;
-                        --  Non-minimal: last byte is
-                        --  all zero (could be removed)
-                        if BS_Len >= 2
-                           and then Last_Byte = 0
-                        then
-                           C.Bad_DER := True;
-                        end if;
-                        --  Unused bits must be zero
-                        if Unused_Bits > 0 then
-                           declare
-                              Mask : constant Byte :=
-                                Shift_Left
-                                  (1, Natural
-                                     (Unused_Bits))
-                                  - 1;
-                           begin
-                              if (Last_Byte and Mask)
-                                    /= 0
-                              then
-                                 C.Bad_DER := True;
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end if;
+                  C.Bad_DER := True;
                end if;
             end;
          end if;
-      end if;
+      end;
    end Parse_Ext_Key_Usage;
 
    procedure Parse_Ext_SKID
@@ -1670,17 +1738,18 @@ is
          then
             Inner_End := P + Inner_Len;
             declare
-               --  Track up to 10 policy OIDs
-               --  for duplicate detection
+               --  Track up to 32 policy OIDs
+               --  for duplicate detection (fail closed on overflow)
+               Max_Policy_OIDs : constant := 32;
                type OID_Rec is record
                   Start : N32 := 0;
                   Len   : N32 := 0;
                end record;
                type OID_Arr is array
-                 (1 .. 10) of OID_Rec;
+                 (1 .. Max_Policy_OIDs) of OID_Rec;
                Seen_OIDs : OID_Arr :=
                  (others => (0, 0));
-               Seen_Count : Natural := 0;
+               Seen_Count : Natural range 0 .. Max_Policy_OIDs := 0;
             begin
             while Valid
                   and then P < Inner_End
@@ -1722,9 +1791,7 @@ is
                      PO_Start := P;
                      --  Check for duplicate
                      for I in 1 .. Seen_Count loop
-                        if I <= 10
-                           and then
-                           Seen_OIDs (I).Len =
+                        if Seen_OIDs (I).Len =
                              PO_Len
                            and then PO_Len > 0
                            and then Can_Read
@@ -1761,13 +1828,15 @@ is
                            end;
                         end if;
                      end loop;
-                     --  Record this OID
-                     if Seen_Count < 10 then
+                     --  Record this OID (fail closed if cap exceeded)
+                     if Seen_Count < Max_Policy_OIDs then
                         Seen_Count :=
                           Seen_Count + 1;
                         Seen_OIDs (Seen_Count) :=
                           (Start => PO_Start,
                            Len   => PO_Len);
+                     else
+                        C.Bad_Cert_Policy := True;
                      end if;
                      Skip (DER, P, PO_Len, Valid);
                      if not Valid then exit; end if;
@@ -2152,15 +2221,16 @@ is
       OID_Start    : N32;
       Val_Len      : N32;
       --  Duplicate extension tracking: store OID start+len for each
-      --  extension seen, reject if any OID appears twice.
-      Max_Seen_Exts : constant := 30;
+      --  extension seen, reject if any OID appears twice or cap exceeded.
+      Max_Seen_Exts : constant := 64;
       type Ext_OID_Entry is record
          Start : N32 := 0;
          Len   : N32 := 0;
       end record;
       type Ext_OID_Array is array (1 .. Max_Seen_Exts) of Ext_OID_Entry;
-      Seen_Exts  : Ext_OID_Array := (others => (0, 0));
-      Seen_Count : Natural range 0 .. Max_Seen_Exts := 0;
+      Seen_Exts    : Ext_OID_Array := (others => (0, 0));
+      Seen_Count   : Natural range 0 .. Max_Seen_Exts := 0;
+      Ext_Tag_End  : N32;
    begin
       if not Valid then return; end if;
       if not (Pos <= DER'Last and then C.S_TBS.Present
@@ -2169,15 +2239,21 @@ is
          return;
       end if;
 
-      pragma Warnings (Off, """Ext_Tag_Len"" is set by ""Parse_Explicit_Tag"" but not used");
       Parse_Explicit_Tag (DER, Pos, TAG_EXTENSIONS, Ext_Tag_Len,
                            Ext_Found, Valid);
-      pragma Warnings (On, """Ext_Tag_Len"" is set by ""Parse_Explicit_Tag"" but not used");
       if not (Valid and then Ext_Found) then return; end if;
+      if not Can_Read (DER, Pos, Ext_Tag_Len) then
+         Valid := False; return;
+      end if;
+      Ext_Tag_End := Pos + Ext_Tag_Len;
 
       C.Has_Extensions := True;
-      --  Outer SEQUENCE of extensions
-      if Pos > DER'Last then return; end if;
+      --  Outer SEQUENCE of extensions (RFC 5280: SIZE (1..MAX))
+      if Pos >= Ext_Tag_End or else Pos > DER'Last then
+         C.Bad_DER := True;
+         Pos := Ext_Tag_End;
+         return;
+      end if;
       Parse_Sequence (DER, Pos, Exts_Seq_Len, Valid);
       if not Valid then return; end if;
 
@@ -2187,37 +2263,52 @@ is
          Valid := False;
          return;
       end if;
+      if Exts_Seq_Len = 0 or else Exts_End /= Ext_Tag_End then
+         C.Bad_DER := True;
+      end if;
 
       --  Loop through each Extension SEQUENCE
       while Valid and then Pos < Exts_End
             and then Pos <= DER'Last
       loop
          if DER (Pos) /= TAG_SEQUENCE then
-            --  Skip unexpected content to end
+            C.Bad_DER := True;
             Pos := Exts_End;
             exit;
          end if;
          Parse_Sequence (DER, Pos, Ext_Seq_Len, Valid);
          if not Valid then exit; end if;
-         if not Can_Read (DER, Pos, Ext_Seq_Len) then
+         if not Can_Read (DER, Pos, Ext_Seq_Len)
+           or else Pos + Ext_Seq_Len > Exts_End
+         then
             Valid := False; exit;
          end if;
          Ext_Seq_End := Pos + Ext_Seq_Len;
 
          --  OID
-         if Pos > DER'Last or else DER (Pos) /= TAG_OID then
+         if Pos >= Ext_Seq_End or else Pos > DER'Last
+           or else DER (Pos) /= TAG_OID
+         then
+            C.Bad_DER := True;
             Pos := Ext_Seq_End;
          else
             Pos := Pos + 1;
             if Pos > DER'Last then Valid := False; exit; end if;
             Parse_Length (DER, Pos, OID_Len, Valid);
             if not Valid then exit; end if;
-            OID_Start := Pos;
-            Skip (DER, Pos, OID_Len, Valid);
-            if not Valid then exit; end if;
+            if OID_Len = 0 or else not Can_Read (DER, Pos, OID_Len)
+              or else Pos + OID_Len > Ext_Seq_End
+            then
+               C.Bad_DER := True;
+               Pos := Ext_Seq_End;
+            else
+               OID_Start := Pos;
+               if not Is_Canonical_DER_OID (DER, OID_Start, OID_Len) then
+                  C.Bad_DER := True;
+               end if;
+               Pos := Pos + OID_Len;
 
-            --  Check for duplicate extension OID
-            if OID_Len > 0 and then Can_Read (DER, OID_Start, OID_Len) then
+               --  Check for duplicate extension OID
                for J in 1 .. Seen_Count loop
                   pragma Loop_Invariant (Seen_Count <= Max_Seen_Exts);
                   if Seen_Exts (J).Len = OID_Len
@@ -2249,41 +2340,55 @@ is
                   Seen_Count := Seen_Count + 1;
                   Seen_Exts (Seen_Count) :=
                     (Start => OID_Start, Len => OID_Len);
-               end if;
-            end if;
-
-            --  Optional critical BOOLEAN
-            declare
-               Is_Critical : Boolean := False;
-            begin
-            if Pos < Ext_Seq_End and then Pos <= DER'Last
-               and then DER (Pos) = TAG_BOOLEAN
-            then
-               --  Parse boolean: tag(1) + len(1) + value(1)
-               if Can_Read (DER, Pos, 3) then
-                  Is_Critical := DER (Pos + 2) /= 0;
-               end if;
-               Skip_TLV (DER, Pos, Valid);
-               if not Valid then exit; end if;
-            end if;
-
-            --  OCTET STRING wrapping the extension value
-            if Pos < Ext_Seq_End and then Pos <= DER'Last
-               and then DER (Pos) = TAG_OCTETSTRING
-            then
-               Pos := Pos + 1;
-               if Pos > DER'Last then Valid := False; exit; end if;
-               Parse_Length (DER, Pos, Val_Len, Valid);
-               if not Valid then exit; end if;
-               if not Can_Read (DER, Pos, Val_Len) then
-                  Valid := False; exit;
+               else
+                  --  Fail closed: cannot guarantee absence of duplicate OIDs
+                  C.Ext_Duplicate := True;
+                  C.Bad_DER := True;
                end if;
 
-               --  Save position to validate extension consumed exactly Val_Len
+               --  Optional critical BOOLEAN (X.690 11.1: length 1, 0x00 or 0xFF)
                declare
-                  Val_Start : constant N32 := Pos;
-                  Val_End   : constant N32 := Pos + Val_Len;
+                  Is_Critical : Boolean := False;
                begin
+               if Pos < Ext_Seq_End and then Pos <= DER'Last
+                  and then DER (Pos) = TAG_BOOLEAN
+               then
+                  if Can_Read (DER, Pos, 3)
+                    and then Pos + 3 <= Ext_Seq_End
+                    and then DER (Pos + 1) = 1
+                  then
+                     if not Is_Canonical_DER_Boolean (DER (Pos + 2)) then
+                        C.Bad_DER := True;
+                     end if;
+                     Is_Critical := DER (Pos + 2) /= 0;
+                     Pos := Pos + 3;
+                  else
+                     C.Bad_DER := True;
+                     Skip_TLV (DER, Pos, Valid);
+                     if not Valid then exit; end if;
+                  end if;
+               end if;
+
+               --  OCTET STRING wrapping the extension value
+               if Pos < Ext_Seq_End and then Pos <= DER'Last
+                  and then DER (Pos) = TAG_OCTETSTRING
+               then
+                  Pos := Pos + 1;
+                  if Pos > DER'Last then Valid := False; exit; end if;
+                  Parse_Length (DER, Pos, Val_Len, Valid);
+                  if not Valid then exit; end if;
+                  if not Can_Read (DER, Pos, Val_Len) then
+                     Valid := False; exit;
+                  end if;
+
+                  declare
+                     Val_Start : constant N32 := Pos;
+                     Val_End   : constant N32 := Pos + Val_Len;
+                  begin
+                  --  Extension SEQUENCE must end right after extnValue
+                  if Val_End /= Ext_Seq_End then
+                     C.Bad_DER := True;
+                  end if;
 
                --  RFC 5280: extension value must not be empty
                if Val_Len = 0 then
@@ -2488,7 +2593,10 @@ is
                elsif OID_Match
                   (DER, OID_Start, OID_Len, OID_CT_SCT_V)
                then
-                  --  RFC 6962 §3.3: SCT extension
+                  --  RFC 6962 §3.3: SCT extension MUST NOT be critical
+                  if Is_Critical then
+                     C.Bad_Ext_Criticality := True;
+                  end if;
                   --  Value must be nested OCTET STRING (0x04)
                   if Val_Len > 0
                      and then Pos <= DER'Last
@@ -2634,51 +2742,72 @@ is
                      C.Ext_Unknown_Critical := True;
                   end if;
                end if;
-               --  Enforce extension value boundary: ensure Pos doesn't
-               --  stray beyond Val_End regardless of what the parser did.
-               --  Reject if parser overshot (read past end of OCTET STRING).
-               if Valid and then Pos > Val_End then
-                  C.Bad_Ext_Content := True;
-               end if;
                pragma Unreferenced (Val_Start);
                end;  --  Val_Start/Val_End declare block
+            else
+               --  Missing extnValue OCTET STRING
+               C.Bad_DER := True;
             end if;
 
             end;  --  Is_Critical declare block
-
-            --  Advance to next extension regardless
             Pos := Ext_Seq_End;
+            end if;
          end if;
       end loop;
+      if Valid and then Pos /= Ext_Tag_End then
+         Pos := Ext_Tag_End;
+      end if;
    end Parse_Extensions;
 
    --  7. Parse outer signature algorithm SEQUENCE + signature BIT STRING
    procedure Parse_Outer_Sig_And_Value
-     (DER   : in     Byte_Seq;
-      Pos   : in out N32;
-      C     : in out Certificate;
-      Valid : in out Boolean)
+     (DER     : in     Byte_Seq;
+      Pos     : in out N32;
+      TBS_Alg : in     Span;
+      C       : in out Certificate;
+      Valid   : in out Boolean)
    with Pre => DER'First = 0 and DER'Last < N32'Last
+               and Span_In_Range (TBS_Alg, DER'Last)
    is
    begin
       if not Valid then return; end if;
 
-      --  Signature Algorithm (again, should match first one)
+      --  Signature Algorithm (RFC 5280 4.1.1.2: MUST match TBS AlgorithmIdentifier
+      --  byte-for-byte, including parameters)
       if Pos <= DER'Last then
          declare
-            SA2_Len : N32;
-            SA2_End : N32;
+            SA2_Len  : N32;
+            SA2_End  : N32;
+            SA2_Span : Span := (0, 0, False);
             SA2_Algo : Algorithm_ID;
          begin
             Parse_Sequence (DER, Pos, SA2_Len, Valid);
-            if Valid and then not Can_Read (DER, Pos, SA2_Len) then
+            if Valid and then (SA2_Len = 0 or else not Can_Read (DER, Pos, SA2_Len)) then
                Valid := False;
             end if;
             if Valid then
                SA2_End := Pos + SA2_Len;
+               SA2_Span := (First => Pos, Last => SA2_End - 1, Present => True);
+               if not Spans_Equal (DER, TBS_Alg, SA2_Span) then
+                  C.Bad_DER := True;
+               end if;
                if Pos <= DER'Last then
                   Parse_Algorithm_OID (DER, Pos, SA2_Algo, Valid);
-                  if Valid and then Is_Post_Quantum_Algorithm (SA2_Algo)
+                  if not Valid or else Pos > SA2_End then
+                     Valid := False; return;
+                  end if;
+                  if SA2_Algo = Algo_RSA_PSS then
+                     declare
+                        PSS_OK : Boolean;
+                     begin
+                        Parse_RSA_PSS_Params (DER, Pos, SA2_End, SA2_Algo, PSS_OK);
+                        if not PSS_OK then
+                           C.Bad_DER := True;
+                        end if;
+                     end;
+                  end if;
+                  if (Is_Post_Quantum_Algorithm (SA2_Algo)
+                      or else SA2_Algo = Algo_Ed25519)
                      and then Pos /= SA2_End
                   then
                      C.Bad_DER := True;
@@ -2721,6 +2850,9 @@ is
             end if;
             Pos := Pos + 1;
             Sig_Len := Sig_Len - 1;
+            if Sig_Len > Max_Sig_Bytes then
+               C.Bad_DER := True;
+            end if;
             if (C.Sig_Algo = Algo_ML_DSA_44 and then Sig_Len /= 2420)
                or else (C.Sig_Algo = Algo_ML_DSA_65 and then Sig_Len /= 3309)
                or else (C.Sig_Algo = Algo_ML_DSA_87 and then Sig_Len /= 4627)
@@ -2751,6 +2883,7 @@ is
       Pos       : N32 := 0;
       TBS_Start : N32;
       TBS_Len   : N32;
+      TBS_Alg   : Span := (0, 0, False);
       Valid     : Boolean := True;
 
       --  Fields we'll populate
@@ -2873,7 +3006,7 @@ is
       if not Valid then Cert := C; OK := False; return; end if;
 
       --  TBS Signature Algorithm
-      Parse_TBS_Sig_Algorithm (DER, Pos, C, Valid);
+      Parse_TBS_Sig_Algorithm (DER, Pos, C, TBS_Alg, Valid);
       if not Valid then Cert := C; OK := False; return; end if;
 
       --  Issuer (SEQUENCE of RDN SETs)
@@ -2887,12 +3020,16 @@ is
          if Issuer_Len > 0 and then not Can_Read (DER, Pos, Issuer_Len) then
             Cert := C; OK := False; return;
          end if;
-         C.S_Issuer_Raw := (First   => Pos,
-                            Last    => Pos + Issuer_Len - 1,
-                            Present => Issuer_Len > 0);
+         if Issuer_Len > 0 then
+            C.S_Issuer_Raw := (First   => Pos,
+                               Last    => Pos + Issuer_Len - 1,
+                               Present => True);
+         else
+            C.S_Issuer_Raw := (0, 0, False);
+         end if;
          Parse_Name (DER, Pos, Issuer_Len,
                      C.S_Issuer_CN, C.S_Issuer_Org, C.S_Issuer_Country,
-                     Dummy_Enc, Valid);
+                     Dummy_Enc, C.Bad_DER, Valid);
       end;
 
       --  Validity
@@ -2910,12 +3047,16 @@ is
             Cert := C; OK := False; return;
          end if;
          C.Has_Subject := (Subject_Len > 0);
-         C.S_Subject_Raw := (First   => Pos,
-                             Last    => Pos + Subject_Len - 1,
-                             Present => Subject_Len > 0);
+         if Subject_Len > 0 then
+            C.S_Subject_Raw := (First   => Pos,
+                                Last    => Pos + Subject_Len - 1,
+                                Present => True);
+         else
+            C.S_Subject_Raw := (0, 0, False);
+         end if;
          Parse_Name (DER, Pos, Subject_Len,
                      C.S_Subject_CN, C.S_Subject_Org, C.S_Subject_Country,
-                     C.Bad_Subject_Encoding, Valid);
+                     C.Bad_Subject_Encoding, C.Bad_DER, Valid);
       end;
 
       --  SubjectPublicKeyInfo
@@ -2936,21 +3077,28 @@ is
          C.V3_UniqueID_NoExts := True;
       end if;
 
-      --  Skip any remaining TBS bytes
-      if Valid and then C.S_TBS.Present and then Pos <= C.S_TBS.Last then
+      --  Reject trailing unparsed bytes inside TBSCertificate
+      if Valid and then C.S_TBS.Present and then Pos /= C.S_TBS.Last + 1 then
+         C.Bad_DER := True;
          Pos := C.S_TBS.Last + 1;
       end if;
 
       --  Outer Signature Algorithm + Signature Value
       pragma Warnings (Off, """Pos"" is set by ""Parse_Outer_Sig_And_Value"" but not used");
-      Parse_Outer_Sig_And_Value (DER, Pos, C, Valid);
+      Parse_Outer_Sig_And_Value (DER, Pos, TBS_Alg, C, Valid);
       pragma Warnings (On, """Pos"" is set by ""Parse_Outer_Sig_And_Value"" but not used");
 
       C.Valid_Flag := Valid;
-      --  Final safety check: verify all spans are within DER range.
-      --  This is a defense-in-depth check that the prover will
-      --  eventually prove statically, making this assertion redundant.
-      if Valid and then not Spans_Valid (C, DER'Last) then
+      --  Final safety check: verify all spans and bounded counts are valid.
+      if Valid and then
+        (not Spans_Valid (C, DER'Last)
+         or else C.SAN_Num > Max_SANs
+         or else C.IP_SAN_Num > Max_SANs
+         or else C.PK_Buf_Len > Max_PK_Bytes
+         or else C.Sig_Buf_Len > Max_Sig_Bytes
+         or else not Is_Valid_Date_Time (C.Validity_Not_Before)
+         or else not Is_Valid_Date_Time (C.Validity_Not_After))
+      then
          C.Valid_Flag := False;
          Valid := False;
       end if;

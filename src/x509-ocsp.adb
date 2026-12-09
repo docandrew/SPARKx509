@@ -94,12 +94,14 @@ is
    ----------------------------------------------------------------------------
 
    --  Walk an Extensions SEQUENCE whose content ends at Exts_End and
-   --  report a critical extension that is not id-pkix-ocsp-nonce.
-   --  Nonce, when present, is returned as its extnValue span.
+   --  reject duplicate extension OIDs (RFC 6960 4.4 / RFC 5280 4.2) and
+   --  empty Extensions sequences. Nonce is recognized ONLY when Allow_Nonce
+   --  is True (responseExtensions, never singleExtensions).
    procedure Walk_Extensions
      (DER          : in     Byte_Seq;
       Pos          : in out N32;
       Exts_End     : in     N32;
+      Allow_Nonce  : in     Boolean;
       Nonce_Span   : in out Span;
       Unknown_Crit : in out Boolean;
       OK           : in out Boolean)
@@ -109,23 +111,55 @@ is
         Post => (if OK then Pos = Exts_End
                  and Span_In_Range (Nonce_Span, DER'Last))
    is
+      Max_OCSP_Exts : constant := 32;
+      type OID_Span_Array is array (1 .. Max_OCSP_Exts) of Span;
+      Seen_OIDs  : OID_Span_Array := (others => (0, 0, False));
+      Seen_Count : Natural range 0 .. Max_OCSP_Exts := 0;
    begin
+      --  RFC 5280: Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension
+      if Pos >= Exts_End then
+         OK := False; return;
+      end if;
+
       while OK and then Pos < Exts_End loop
          pragma Loop_Invariant (Pos <= DER'Last);
          pragma Loop_Invariant (Span_In_Range (Nonce_Span, DER'Last));
+         pragma Loop_Invariant
+           (for all K in 1 .. Seen_Count =>
+              Span_In_Range (Seen_OIDs (K), DER'Last));
          pragma Loop_Variant (Increases => Pos);
          declare
             OID_Start, OID_Len : N32;
             Val_Start, Val_Len : N32;
             Critical           : Boolean;
+            Cur_OID            : Span;
          begin
             Next_Extension (DER, Pos, OID_Start, OID_Len, Critical,
                             Val_Start, Val_Len, OK);
             if not OK then return; end if;
             if Pos > Exts_End then OK := False; return; end if;
-            if OID_Match (DER, OID_Start, OID_Len, OID_OCSP_NONCE) then
-               Nonce_Span := (First => Val_Start, Last => Val_Start + Val_Len - 1,
-                              Present => True);
+
+            Cur_OID := Make_Span (DER, OID_Start, OID_Len);
+            for J in 1 .. Seen_Count loop
+               pragma Loop_Invariant
+                 (for all K in 1 .. Seen_Count =>
+                    Span_In_Range (Seen_OIDs (K), DER'Last));
+               if Spans_Equal (DER, Seen_OIDs (J), Cur_OID) then
+                  OK := False;
+                  return;
+               end if;
+            end loop;
+            if Seen_Count = Max_OCSP_Exts then
+               OK := False;
+               return;
+            end if;
+            Seen_Count := Seen_Count + 1;
+            Seen_OIDs (Seen_Count) := Cur_OID;
+
+            if Allow_Nonce
+              and then OID_Match (DER, OID_Start, OID_Len, OID_OCSP_NONCE)
+            then
+               Nonce_Span := Make_Span (DER, Val_Start, Val_Len);
             elsif Critical then
                Unknown_Crit := True;
             end if;
@@ -188,8 +222,14 @@ is
             if Pos > DER'Last then OK := False; return; end if;
             Parse_Length (DER, Pos, OID_Len, OK);
             if not OK then return; end if;
-            if not Can_Read (DER, Pos, OID_Len) then OK := False; return; end if;
+            if OID_Len = 0 or else not Can_Read (DER, Pos, OID_Len)
+              or else not Is_Canonical_DER_OID (DER, Pos, OID_Len)
+            then
+               OK := False; return;
+            end if;
             OID_Start := Pos;
+            Pos := Pos + OID_Len;
+            if Pos > Alg_End then OK := False; return; end if;
             if OID_Match (DER, OID_Start, OID_Len, OID_SHA1) then
                R.Hash_Algo := Hash_SHA1;
             elsif OID_Match (DER, OID_Start, OID_Len, OID_SHA256) then
@@ -199,7 +239,16 @@ is
             elsif OID_Match (DER, OID_Start, OID_Len, OID_SHA512) then
                R.Hash_Algo := Hash_SHA512;
             end if;
-            Pos := Alg_End;  --  skip optional NULL parameters
+            --  Hash AlgorithmIdentifier parameters must be absent or DER NULL
+            if Pos < Alg_End then
+               if Alg_End - Pos /= 2
+                 or else DER (Pos) /= TAG_NULL
+                 or else DER (Pos + 1) /= 16#00#
+               then
+                  OK := False; return;
+               end if;
+               Pos := Alg_End;
+            end if;
          end;
 
          --  issuerNameHash OCTET STRING
@@ -209,8 +258,8 @@ is
          begin
             Enter_Octet_String (DER, Pos, H_End, OK);
             if not OK then return; end if;
-            if H_End > ID_End or else H_End = Pos then OK := False; return; end if;
-            R.S_Issuer_Name_Hash := (First => Pos, Last => H_End - 1, Present => True);
+            if H_End > ID_End or else H_End <= Pos then OK := False; return; end if;
+            R.S_Issuer_Name_Hash := Make_Span (DER, Pos, H_End - Pos);
             Pos := H_End;
          end;
 
@@ -221,8 +270,8 @@ is
          begin
             Enter_Octet_String (DER, Pos, H_End, OK);
             if not OK then return; end if;
-            if H_End > ID_End or else H_End = Pos then OK := False; return; end if;
-            R.S_Issuer_Key_Hash := (First => Pos, Last => H_End - 1, Present => True);
+            if H_End > ID_End or else H_End <= Pos then OK := False; return; end if;
+            R.S_Issuer_Key_Hash := Make_Span (DER, Pos, H_End - Pos);
             Pos := H_End;
          end;
 
@@ -237,10 +286,12 @@ is
             if Pos > DER'Last then OK := False; return; end if;
             Parse_Length (DER, Pos, S_Len, OK);
             if not OK then return; end if;
-            if S_Len = 0 or else not Can_Read (DER, Pos, S_Len) then
+            if S_Len = 0 or else not Can_Read (DER, Pos, S_Len)
+              or else not Is_Minimal_DER_Integer (DER, Pos, S_Len)
+            then
                OK := False; return;
             end if;
-            R.S_Serial := (First => Pos, Last => Pos + S_Len - 1, Present => True);
+            R.S_Serial := Make_Span (DER, Pos, S_Len);
             Pos := Pos + S_Len;
             if Pos /= ID_End then OK := False; return; end if;
          end;
@@ -265,17 +316,18 @@ is
             if not OK then return; end if;
             if S_End > SR_End then OK := False; return; end if;
             if Pos >= S_End then OK := False; return; end if;
-            Parse_Time_TLV (DER, Pos, R.Revocation_Time, OK);
+            Parse_Generalized_Time_TLV (DER, Pos, R.Revocation_Time, OK);
             if not OK then return; end if;
             if Pos > S_End then OK := False; return; end if;
             if Pos < S_End then
                declare
                   RR_End : N32;
+                  R_Byte : Byte;
                begin
                   Enter_Explicit (DER, Pos, TAG_REVOCATION_REASON, RR_End, OK);
                   if not OK then return; end if;
                   if RR_End /= S_End then OK := False; return; end if;
-                  --  CRLReason ENUMERATED, one octet
+                  --  CRLReason ENUMERATED (RFC 5280 5.3.1: 0..6, 8..10)
                   if not Can_Read (DER, Pos, 3)
                     or else DER (Pos) /= TAG_ENUMERATED
                     or else DER (Pos + 1) /= 1
@@ -283,8 +335,12 @@ is
                   then
                      OK := False; return;
                   end if;
+                  R_Byte := DER (Pos + 2);
+                  if R_Byte > 10 or else R_Byte = 7 then
+                     OK := False; return;
+                  end if;
                   R.Has_Reason := True;
-                  R.Reason := Natural (DER (Pos + 2));
+                  R.Reason := Natural (R_Byte);
                   Pos := Pos + 3;
                end;
             end if;
@@ -296,7 +352,7 @@ is
 
       --  thisUpdate GeneralizedTime
       if Pos >= SR_End then OK := False; return; end if;
-      Parse_Time_TLV (DER, Pos, R.This_Update, OK);
+      Parse_Generalized_Time_TLV (DER, Pos, R.This_Update, OK);
       if not OK then return; end if;
       if Pos > SR_End then OK := False; return; end if;
 
@@ -308,7 +364,7 @@ is
             Enter_Explicit (DER, Pos, TAG_NEXT_UPDATE, NU_End, OK);
             if not OK then return; end if;
             if NU_End > SR_End or else Pos >= NU_End then OK := False; return; end if;
-            Parse_Time_TLV (DER, Pos, R.Next_Update, OK);
+            Parse_Generalized_Time_TLV (DER, Pos, R.Next_Update, OK);
             if not OK then return; end if;
             if Pos /= NU_End then OK := False; return; end if;
             R.Has_Next_Update := True;
@@ -329,8 +385,11 @@ is
             if not OK then return; end if;
             Exts_End := Pos + Exts_Len;
             if Exts_End /= SE_End then OK := False; return; end if;
-            Walk_Extensions (DER, Pos, Exts_End, Dummy_Nonce,
-                             R.Unknown_Critical, OK);
+            Walk_Extensions (DER, Pos, Exts_End,
+                             Allow_Nonce => False,
+                             Nonce_Span => Dummy_Nonce,
+                             Unknown_Crit => R.Unknown_Critical,
+                             OK => OK);
             if not OK then return; end if;
          end;
       end if;
@@ -350,7 +409,10 @@ is
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last and Spans_Valid (C, DER'Last),
         Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
-                 and Spans_Valid (C, DER'Last))
+                 and Spans_Valid (C, DER'Last)
+                 and C.S_TBS.Present
+                 and C.S_Responder.Present
+                 and Is_Valid_Date_Time (C.Produced))
    is
       RD_Start : constant N32 := Pos;
       RD_Len   : N32;
@@ -359,7 +421,7 @@ is
       Parse_Sequence_Hdr (DER, Pos, RD_Len, OK);
       if not OK then return; end if;
       RD_End := Pos + RD_Len;
-      C.S_TBS := (First => RD_Start, Last => RD_End - 1, Present => True);
+      C.S_TBS := Make_Span (DER, RD_Start, RD_End - RD_Start);
 
       --  version [0] EXPLICIT Version DEFAULT v1
       if Pos < RD_End and then DER (Pos) = TAG_RD_VERSION then
@@ -377,7 +439,9 @@ is
             if Pos > DER'Last then OK := False; return; end if;
             Parse_Length (DER, Pos, V_Len, OK);
             if not OK then return; end if;
-            if V_Len /= 1 or else Pos > DER'Last or else Pos + 1 /= V_End then
+            if V_Len /= 1 or else Pos > DER'Last or else Pos + 1 /= V_End
+              or else DER (Pos) >= 16#80#
+            then
                OK := False; return;
             end if;
             C.Resp_Version := Natural (DER (Pos)) + 1;
@@ -404,7 +468,7 @@ is
                OK := False; return;
             end if;
             C.Resp_Kind := Responder_By_Name;
-            C.S_Responder := (First => Pos, Last => ID_End - 1, Present => True);
+            C.S_Responder := Make_Span (DER, Pos, In_Len);
             Pos := ID_End;
          elsif Tag = TAG_RID_BY_KEY then
             Enter_Explicit (DER, Pos, TAG_RID_BY_KEY, ID_End, OK);
@@ -420,7 +484,7 @@ is
                   OK := False; return;
                end if;
                C.Resp_Kind := Responder_By_Key;
-               C.S_Responder := (First => Pos, Last => K_End - 1, Present => True);
+               C.S_Responder := Make_Span (DER, Pos, 20);
                Pos := K_End;
             end;
          else
@@ -430,7 +494,7 @@ is
 
       --  producedAt GeneralizedTime
       if Pos >= RD_End then OK := False; return; end if;
-      Parse_Time_TLV (DER, Pos, C.Produced, OK);
+      Parse_Generalized_Time_TLV (DER, Pos, C.Produced, OK);
       if not OK then return; end if;
       if Pos > RD_End then OK := False; return; end if;
 
@@ -483,7 +547,11 @@ is
             if not OK then return; end if;
             Exts_End := Pos + Exts_Len;
             if Exts_End /= RE_End then OK := False; return; end if;
-            Walk_Extensions (DER, Pos, Exts_End, C.S_Nonce, C.Unknown_Crit, OK);
+            Walk_Extensions (DER, Pos, Exts_End,
+                             Allow_Nonce => True,
+                             Nonce_Span => C.S_Nonce,
+                             Unknown_Crit => C.Unknown_Crit,
+                             OK => OK);
             if not OK then return; end if;
          end;
       end if;
@@ -504,7 +572,12 @@ is
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last and Basic_End <= DER'Last + 1
                 and Spans_Valid (C, DER'Last),
-        Post => (if OK then Pos = Basic_End and Spans_Valid (C, DER'Last))
+        Post => (if OK then Pos = Basic_End and Spans_Valid (C, DER'Last)
+                 and C.S_TBS.Present
+                 and C.S_Responder.Present
+                 and C.Sig_Buf_Len > 0
+                 and C.Sig_Buf_Len <= Max_Sig_Bytes
+                 and Is_Valid_Date_Time (C.Produced))
    is
       B_Len : N32;
       B_End : N32;
@@ -531,8 +604,21 @@ is
          Alg_End := Pos + Alg_Len;
          if Alg_End > B_End or else Pos >= Alg_End then OK := False; return; end if;
          Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, OK);
-         if not OK then return; end if;
-         if Is_Post_Quantum_Algorithm (C.Sig_Algo) and then Pos /= Alg_End then
+         if not OK or else Pos > Alg_End then OK := False; return; end if;
+         if C.Sig_Algo = Algo_RSA_PSS then
+            declare
+               PSS_OK : Boolean;
+            begin
+               Parse_RSA_PSS_Params (DER, Pos, Alg_End, C.Sig_Algo, PSS_OK);
+               if not PSS_OK then
+                  OK := False;
+                  return;
+               end if;
+            end;
+         end if;
+         if (Is_Post_Quantum_Algorithm (C.Sig_Algo) or else C.Sig_Algo = Algo_Ed25519)
+           and then Pos /= Alg_End
+         then
             OK := False;
             return;
          end if;
@@ -591,7 +677,7 @@ is
                   if C.Cert_Num < Max_Embedded_Certs then
                      C.Cert_Num := C.Cert_Num + 1;
                      C.Certs (C.Cert_Num) :=
-                       (First => Cert_Start, Last => Pos - 1, Present => True);
+                       Make_Span (DER, Cert_Start, Pos - Cert_Start);
                   end if;
                end;
             end loop;
@@ -640,9 +726,13 @@ is
          if O_End /= DER'Last + 1 then return; end if;
       end;
 
-      --  responseStatus ENUMERATED
+      --  responseStatus ENUMERATED (non-negative single octet)
       if Pos >= O_End or else DER (Pos) /= TAG_ENUMERATED then return; end if;
-      if not Can_Read (DER, Pos, 3) or else DER (Pos + 1) /= 1 then return; end if;
+      if not Can_Read (DER, Pos, 3) or else DER (Pos + 1) /= 1
+        or else DER (Pos + 2) >= 16#80#
+      then
+         return;
+      end if;
       case DER (Pos + 2) is
          when 0      => C.Resp_Status := Successful;
          when 1      => C.Resp_Status := Malformed_Request;

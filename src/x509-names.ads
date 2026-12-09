@@ -12,7 +12,10 @@ is
       Hostname : String) return Boolean
    with Pre  => DER'First = 0 and DER'Last < N32'Last,
         Post => (if Matches_Hostname'Result then
-                   Is_Valid (Cert) and then Hostname'Length > 0);
+                   Is_Valid (Cert)
+                   and then Hostname'Length > 0
+                   and then (for all I in Hostname'Range =>
+                               Hostname (I) /= '*'));
 
    --  CABF BR 7.1.4.3: if the cert has a Subject CN, it must be a
    --  byte-for-byte copy of a SAN dNSName or iPAddress value.
@@ -42,7 +45,10 @@ is
       B     : Span) return Boolean
    with Pre  => A_DER'First = 0 and A_DER'Last < N32'Last
                 and B_DER'First = 0 and B_DER'Last < N32'Last,
-        Post => (if DN_Spans_Equal'Result then A.Present and then B.Present);
+        Post => (if DN_Spans_Equal'Result then
+                   A.Present and then B.Present
+                   and then A.First <= A.Last and then A.Last <= A_DER'Last
+                   and then B.First <= B.Last and then B.Last <= B_DER'Last);
 
    --  RFC 5280 §7.1: Issuer DN matching with semantic normalization.
    function Issuer_Matches
@@ -58,10 +64,11 @@ is
 
    --  RFC 5280 §4.2.1.10: Name constraints satisfaction.
    function Satisfies_Name_Constraints
-     (Cert       : Certificate;
-      Cert_DER   : Byte_Seq;
-      Issuer     : Certificate;
-      Issuer_DER : Byte_Seq) return Boolean
+     (Cert           : Certificate;
+      Cert_DER       : Byte_Seq;
+      Issuer         : Certificate;
+      Issuer_DER     : Byte_Seq;
+      Force_Check_CN : Boolean := False) return Boolean
    with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
                and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last;
 

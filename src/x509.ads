@@ -40,6 +40,8 @@ is
       Algo_RSA_PKCS1_SHA384,
       Algo_RSA_PKCS1_SHA512,
       Algo_RSA_PSS,
+      Algo_RSA_PSS_SHA384,
+      Algo_RSA_PSS_SHA512,
       Algo_ECDSA_P256_SHA256,
       Algo_ECDSA_P384_SHA384,
       Algo_Ed25519,
@@ -100,6 +102,24 @@ is
    function DT_Before_Or_Equal (A, B : Date_Time) return Boolean is
      (not DT_Before (B, A));
 
+   --  Gregorian calendar validity (exact leap-year rule)
+   function Is_Leap_Year (Y : Natural) return Boolean is
+     ((Y mod 4 = 0 and then Y mod 100 /= 0) or else Y mod 400 = 0);
+
+   function Days_In_Month (Y, M : Natural) return Natural is
+     (case M is
+        when 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        when 4 | 6 | 9 | 11              => 30,
+        when 2                           => (if Is_Leap_Year (Y) then 29 else 28),
+        when others                      => 0);
+
+   function Is_Valid_Date_Time (T : Date_Time) return Boolean is
+     (T.Month in 1 .. 12
+      and then T.Day in 1 .. Days_In_Month (T.Year, T.Month)
+      and then T.Hour <= 23
+      and then T.Minute <= 59
+      and then T.Second <= 59);
+
    ----------------------------------------------------------------------------
    --  Certificate (opaque type)
    ----------------------------------------------------------------------------
@@ -112,7 +132,7 @@ is
 
    --  True if a single span is within DER'Range (or not present)
    function Span_In_Range (S : Span; DER_Last : N32) return Boolean is
-     (not S.Present or else (S.First <= DER_Last and S.Last <= DER_Last));
+     (not S.Present or else (S.First <= S.Last and then S.Last <= DER_Last));
 
    --  True if all spans in the certificate point within DER(0..DER_Last).
    --  This is the central safety predicate: if Spans_Valid holds, then
@@ -133,8 +153,15 @@ is
       Cert :    out Certificate;
       OK   :    out Boolean)
    with Pre  => DER'First = 0 and DER'Last < N32'Last,
-        Post => (if OK then Is_Valid (Cert)
-                              and Spans_Valid (Cert, DER'Last));
+        Post => (if OK then
+                   Is_Valid (Cert)
+                   and then Spans_Valid (Cert, DER'Last)
+                   and then SAN_Count (Cert) <= Max_SANs
+                   and then IP_SAN_Count (Cert) <= Max_SANs
+                   and then PK_Length (Cert) <= Max_PK_Bytes
+                   and then Sig_Length (Cert) <= Max_Sig_Bytes
+                   and then Is_Valid_Date_Time (Not_Before (Cert))
+                   and then Is_Valid_Date_Time (Not_After (Cert)));
 
    ----------------------------------------------------------------------------
    --  Validity & version
@@ -292,7 +319,10 @@ is
    with Pre  => DER'First = 0 and DER'Last < N32'Last
                 and Spans_Valid (Cert, DER'Last),
         Post => (if Matches_Hostname'Result then
-                   Is_Valid (Cert) and then Hostname'Length > 0);
+                   Is_Valid (Cert)
+                   and then Hostname'Length > 0
+                   and then (for all I in Hostname'Range =>
+                               Hostname (I) /= '*'));
 
    --  CABF BR 7.1.4.3: if the cert has a Subject CN, it must be a
    --  byte-for-byte copy of a SAN dNSName or iPAddress value.
@@ -329,7 +359,10 @@ is
       B     : Span) return Boolean
    with Pre  => A_DER'First = 0 and A_DER'Last < N32'Last
                 and B_DER'First = 0 and B_DER'Last < N32'Last,
-        Post => (if DN_Spans_Equal'Result then A.Present and then B.Present);
+        Post => (if DN_Spans_Equal'Result then
+                   A.Present and then B.Present
+                   and then A.First <= A.Last and then A.Last <= A_DER'Last
+                   and then B.First <= B.Last and then B.Last <= B_DER'Last);
 
    --  RFC 5280 §7.1: Check if Issuer_DER's subject DN matches Cert_DER's
    --  issuer DN.  Comparison is semantic: RDN attributes are matched by
@@ -415,11 +448,15 @@ is
    --  Check if the cert satisfies the issuer's name constraints.
    --  Returns True if no name constraints or all constraints satisfied.
    --  Needs both DER buffers to compare DNS names.
+   --  When Force_Check_CN is True (used for leaf certificates, including
+   --  CA-as-leaf under Mode_RFC5280), a CN-only certificate is also bound
+   --  by permitted dNSName subtrees even if Is_CA (Cert) is True.
    function Satisfies_Name_Constraints
-     (Cert       : Certificate;
-      Cert_DER   : Byte_Seq;
-      Issuer     : Certificate;
-      Issuer_DER : Byte_Seq) return Boolean
+     (Cert           : Certificate;
+      Cert_DER       : Byte_Seq;
+      Issuer         : Certificate;
+      Issuer_DER     : Byte_Seq;
+      Force_Check_CN : Boolean := False) return Boolean
    with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
                and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
                and Spans_Valid (Cert, Cert_DER'Last)
@@ -510,6 +547,55 @@ is
    --  checking for its lifetime.
    function Has_OCSP_NoCheck (Cert : Certificate) return Boolean;
 
+   --  Comprehensive structural validation excluding only Bad_Serial
+   --  (used for legacy trust anchors whose serial numbers pre-date RFC 5280
+   --  4.1.2.2, without bypassing any other structural check).
+   function Is_Structurally_Valid_Ignore_Serial
+     (Cert : Certificate;
+      Now  : Date_Time) return Boolean
+   with Post =>
+     (if Is_Structurally_Valid_Ignore_Serial'Result then
+        Is_Valid (Cert)
+        and not Has_Unknown_Critical_Extension (Cert)
+        and Is_Date_Valid (Cert, Now)
+        and Sig_Algorithm (Cert) /= Algo_Unknown
+        and PK_Algorithm (Cert) /= Algo_Unknown
+        and PK_Length (Cert) > 0
+        and PK_Length (Cert) <= Max_PK_Bytes
+        and Sig_Length (Cert) > 0
+        and Sig_Length (Cert) <= Max_Sig_Bytes
+        and TBS (Cert).Present
+        and Serial (Cert).Present
+        and Version (Cert) in 1 .. 3
+        and (Version (Cert) >= 3 or else not Has_Extensions (Cert))
+        and not Has_Duplicate_Extension (Cert)
+        and Sig_Algorithm_2 (Cert) /= Algo_Unknown
+        and Sig_Algorithm (Cert) = Sig_Algorithm_2 (Cert)
+        and Algorithms_Valid (Cert)
+        and not Has_Key_Cert_Sign_Without_CA (Cert)
+        and not Has_Bad_Extension_Criticality (Cert)
+        and not Has_Bad_Time_Format (Cert)
+        and not Has_Bad_SAN (Cert)
+        and not Has_Empty_Key_Usage_Value (Cert)
+        and not Has_Bad_MLDSA_Key_Usage (Cert)
+        and not CA_Missing_Subject_Key_ID (Cert)
+        and not Has_Unique_ID_Version_Error (Cert)
+        and not Has_SAN_Subject_Error (Cert)
+        and not Has_Bad_Ext_Content (Cert)
+        and not Has_Bad_PubKey (Cert)
+        and not Has_AKID_Missing_Key_ID (Cert)
+        and not Has_Name_Constraints_NonCA (Cert)
+        and not Has_Bad_Inhibit_Value (Cert)
+        and not Has_Bad_DER (Cert)
+        and not Has_Bad_Cert_Policy (Cert)
+        and not Has_Bad_AKID (Cert)
+        and not Has_Bad_Subject_Encoding (Cert)
+        and not Has_Bad_EKU_Content (Cert)
+        and not Has_Bad_CRL_DP (Cert)
+        and not Has_SAN_Critical_With_Subject (Cert)
+        and not Has_V3_UniqueID_NoExts (Cert)
+        and not Has_Path_Len_Without_CA (Cert));
+
    --  Comprehensive structural validation (everything except signature).
    --  The postcondition formally encodes RFC 5280 requirements:
    --  if True is returned, ALL of these conditions hold.
@@ -518,8 +604,10 @@ is
       Now  : Date_Time) return Boolean
    with Post =>
      (if Is_Structurally_Valid'Result then
+        Is_Structurally_Valid_Ignore_Serial (Cert, Now)
+        and not Has_Bad_Serial (Cert)
         --  RFC 5280 4.1: Must have parsed successfully
-        Is_Valid (Cert)
+        and Is_Valid (Cert)
         --  RFC 5280 4.2: No unrecognized critical extensions
         and not Has_Unknown_Critical_Extension (Cert)
         --  RFC 5280 4.1.2.5: Must be within validity period
@@ -528,9 +616,15 @@ is
         and Sig_Algorithm (Cert) /= Algo_Unknown
         --  Must have known public key algorithm
         and PK_Algorithm (Cert) /= Algo_Unknown
+        and PK_Length (Cert) > 0
+        and PK_Length (Cert) <= Max_PK_Bytes
+        and Sig_Length (Cert) > 0
+        and Sig_Length (Cert) <= Max_Sig_Bytes
         --  Must have TBS data for signature verification
         and TBS (Cert).Present
-        --  RFC 5280 4.1.2.1: v1/v2 certs must not have extensions
+        and Serial (Cert).Present
+        --  RFC 5280 4.1.2.1: version in v1..v3 and v1/v2 certs must not have extensions
+        and Version (Cert) in 1 .. 3
         and (Version (Cert) >= 3 or else not Has_Extensions (Cert))
         --  RFC 5280 4.2: No duplicate extensions
         and not Has_Duplicate_Extension (Cert)
@@ -542,8 +636,6 @@ is
         and not Has_Key_Cert_Sign_Without_CA (Cert)
         --  RFC 5280 4.2: Extension criticality enforcement
         and not Has_Bad_Extension_Criticality (Cert)
-        --  RFC 5280 4.1.2.2: Serial number validation
-        and not Has_Bad_Serial (Cert)
         --  RFC 5280 4.1.2.5: Time format validation
         and not Has_Bad_Time_Format (Cert)
         --  RFC 5280 4.2.1.6: SAN must not be malformed
@@ -738,5 +830,11 @@ private
    function Is_Valid (Cert : Certificate) return Boolean is (Cert.Valid_Flag);
    function Issuer_Raw (Cert : Certificate) return Span is (Cert.S_Issuer_Raw);
    function Subject_Raw (Cert : Certificate) return Span is (Cert.S_Subject_Raw);
+   function SAN_Count (Cert : Certificate) return Natural is (Cert.SAN_Num);
+   function IP_SAN_Count (Cert : Certificate) return Natural is (Cert.IP_SAN_Num);
+   function PK_Length (Cert : Certificate) return N32 is (Cert.PK_Buf_Len);
+   function Sig_Length (Cert : Certificate) return N32 is (Cert.Sig_Buf_Len);
+   function Not_Before (Cert : Certificate) return Date_Time is (Cert.Validity_Not_Before);
+   function Not_After (Cert : Certificate) return Date_Time is (Cert.Validity_Not_After);
 
 end X509;

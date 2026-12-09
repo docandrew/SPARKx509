@@ -35,7 +35,20 @@ is
       OK   : in out Boolean)
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last,
-        Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1);
+        Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
+                 and Is_Valid_Date_Time (T));
+
+   --  Parse a GeneralizedTime-only TLV at Pos (RFC 6960 4.2.2 mandates
+   --  GeneralizedTime, never UTCTime, for OCSP timestamps).
+   procedure Parse_Generalized_Time_TLV
+     (DER  : in     Byte_Seq;
+      Pos  : in out N32;
+      T    :    out Date_Time;
+      OK   : in out Boolean)
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
+                 and Is_Valid_Date_Time (T));
 
    --  Walk one Extension ::= SEQUENCE { extnID OBJECT IDENTIFIER,
    --  critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING } at Pos.
@@ -55,8 +68,10 @@ is
                 and DER'Last < N32'Last,
         Post => (if OK then
                    Pos > Pos'Old
+                   and Pos <= DER'Last + 1
                    and OID_Len > 0 and Val_Len > 0
                    and Can_Read (DER, OID_Start, OID_Len)
+                   and Is_Canonical_DER_OID (DER, OID_Start, OID_Len)
                    and Can_Read (DER, Val_Start, Val_Len)
                    and Val_Start + Val_Len = Pos);
 
@@ -127,8 +142,8 @@ is
                and Span_In_Range (IDP_DPN, CRL_DER'Last)
                and Span_In_Range (CRL_Issuer, CRL_DER'Last);
 
-   --  DER BOOLEAN value at Pos (tag 0x01, length 1). Value True when
-   --  the octet is non-zero (DER requires 0xFF; X.690 8.2.2).
+   --  DER BOOLEAN value at Pos (tag 0x01, length 1, value 0x00 or 0xFF
+   --  per X.690 11.1).
    procedure Parse_Boolean
      (DER   : in     Byte_Seq;
       Pos   : in out N32;
@@ -136,6 +151,10 @@ is
       OK    : in out Boolean)
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last,
-        Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1);
+        Post => (if OK then
+                   Pos = Pos'Old + 3
+                   and Pos <= DER'Last + 1
+                   and Is_Canonical_DER_Boolean (DER (Pos'Old + 2))
+                   and Value = (DER (Pos'Old + 2) = 16#FF#));
 
 end X509.DER_Ext;

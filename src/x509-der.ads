@@ -24,15 +24,68 @@ is
    TAG_SET         : constant Byte := 16#31#;
    TAG_VERSION     : constant Byte := 16#A0#;
    TAG_EXTENSIONS  : constant Byte := 16#A3#;
-   TAG_IA5STRING   : constant Byte := 16#86#;
+   TAG_IA5STRING   : constant Byte := 16#16#;
 
    ----------------------------------------------------------------------------
-   --  Bounds checking
+   --  Bounds checking & DER canonicality predicates (X.690)
    ----------------------------------------------------------------------------
 
    function Can_Read
      (DER : Byte_Seq; Pos : N32; N : N32) return Boolean
    is (Pos <= DER'Last and then N <= DER'Last - Pos + 1);
+
+   --  Build a verified non-empty Span within DER'Range without forcing
+   --  modular bitvector wrap-around reasoning at every caller site.
+   function Make_Span
+     (DER : Byte_Seq; First, Len : N32) return Span
+   with Pre  => DER'First = 0 and DER'Last < N32'Last
+                and Len >= 1 and Can_Read (DER, First, Len),
+        Post => Span_In_Range (Make_Span'Result, DER'Last)
+                and Make_Span'Result.Present
+                and Make_Span'Result.First = First
+                and Make_Span'Result.Last = First + Len - 1;
+
+   --  X.690 11.1: DER BOOLEAN MUST be 0x00 (FALSE) or 0xFF (TRUE).
+   function Is_Canonical_DER_Boolean (B : Byte) return Boolean is
+     (B = 16#00# or else B = 16#FF#);
+
+   --  X.690 8.3.2: minimal two's-complement INTEGER content (no redundant
+   --  leading 0x00 before < 0x80, or leading 0xFF before >= 0x80).
+   function Is_Minimal_DER_Integer
+     (DER : Byte_Seq; Start, Len : N32) return Boolean
+   is
+     (Len >= 1
+      and then Can_Read (DER, Start, Len)
+      and then
+        (Len = 1
+         or else not
+           ((DER (Start) = 16#00# and then DER (Start + 1) < 16#80#)
+            or else
+            (DER (Start) = 16#FF# and then DER (Start + 1) >= 16#80#))))
+   with Pre => DER'First = 0 and DER'Last < N32'Last;
+
+   --  X.690 8.6 / 11.2: valid BIT STRING content (unused-bits byte + data).
+   function Is_Valid_DER_BitString_Content
+     (DER : Byte_Seq; Start, Len : N32) return Boolean
+   is
+     (Len >= 1
+      and then Can_Read (DER, Start, Len)
+      and then DER (Start) <= 7
+      and then
+        (if Len = 1 then DER (Start) = 0
+         else (DER (Start) = 0
+               or else (DER (Start + Len - 1)
+                        and (Shift_Left (1, Natural (DER (Start))) - 1)) = 0)))
+   with Pre => DER'First = 0 and DER'Last < N32'Last;
+
+   --  X.690 8.19: canonical base-128 VLQ OID content (non-empty, no
+   --  leading 0x80 subidentifier padding, final byte has MSB clear).
+   function Is_Canonical_DER_OID
+     (DER : Byte_Seq; Start, Len : N32) return Boolean
+   with Pre  => DER'First = 0 and DER'Last < N32'Last,
+        Post => (if Is_Canonical_DER_OID'Result then
+                   Len >= 1 and then Can_Read (DER, Start, Len)
+                   and then DER (Start + Len - 1) < 16#80#);
 
    ----------------------------------------------------------------------------
    --  DER length and structure parsing
@@ -45,22 +98,31 @@ is
       OK  : in out Boolean)
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last,
-        Post => (if OK then Pos > Pos'Old);
+        Post => (if OK then
+                   Pos > Pos'Old
+                   and then Pos <= DER'Last + 1
+                   and then Pos - Pos'Old in 1 .. 4
+                   and then (if Pos - Pos'Old = 1 then Len < 128
+                             elsif Pos - Pos'Old = 2 then Len in 128 .. 255
+                             elsif Pos - Pos'Old = 3 then Len in 256 .. 65535
+                             else Len >= 65536));
 
    procedure Parse_Sequence
      (DER : in     Byte_Seq;
       Pos : in out N32;
       Len :    out N32;
       OK  : in out Boolean)
-   with Pre => OK and DER'First = 0 and Pos <= DER'Last
-               and DER'Last < N32'Last;
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK then Pos > Pos'Old and then Pos <= DER'Last + 1);
 
    procedure Enter_Sequence
      (DER : in     Byte_Seq;
       Pos : in out N32;
       OK  : in out Boolean)
-   with Pre => OK and DER'First = 0 and Pos <= DER'Last
-               and DER'Last < N32'Last;
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK then Pos > Pos'Old and then Pos <= DER'Last + 1);
 
    procedure Parse_Explicit_Tag
      (DER      : in     Byte_Seq;
@@ -69,22 +131,29 @@ is
       Len      :    out N32;
       Found    :    out Boolean;
       OK       : in out Boolean)
-   with Pre => OK and DER'First = 0 and Pos <= DER'Last
-               and DER'Last < N32'Last;
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK and Found then Pos > Pos'Old and then Pos <= DER'Last + 1
+                 elsif not Found then Pos = Pos'Old);
 
    procedure Skip
      (DER : in     Byte_Seq;
       Pos : in out N32;
       Len : in     N32;
       OK  : in out Boolean)
-   with Pre => OK;
+   with Pre  => OK,
+        Post => (if OK then
+                   (if Len > 0 then Can_Read (DER, Pos'Old, Len)
+                    and then Pos = Pos'Old + Len
+                    else Pos = Pos'Old));
 
    procedure Skip_TLV
      (DER : in     Byte_Seq;
       Pos : in out N32;
       OK  : in out Boolean)
-   with Pre => OK and DER'First = 0 and Pos <= DER'Last
-               and DER'Last < N32'Last;
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK then Pos > Pos'Old and then Pos <= DER'Last + 1);
 
    ----------------------------------------------------------------------------
    --  Byte copying
@@ -133,6 +202,15 @@ is
      (16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0D#);
    OID_RSA_PSS      : constant Byte_Seq (0 .. 8) :=
      (16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0A#);
+   --  RFC 4055 / FIPS 180-4 hash & MGF1 OIDs for RSASSA-PSS-params
+   OID_MGF1         : constant Byte_Seq (0 .. 8) :=
+     (16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#08#);
+   OID_SHA256       : constant Byte_Seq (0 .. 8) :=
+     (16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#02#, 16#01#);
+   OID_SHA384       : constant Byte_Seq (0 .. 8) :=
+     (16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#02#, 16#02#);
+   OID_SHA512       : constant Byte_Seq (0 .. 8) :=
+     (16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#02#, 16#03#);
    OID_ECDSA_SHA256 : constant Byte_Seq (0 .. 7) :=
      (16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#04#, 16#03#, 16#02#);
    OID_ECDSA_SHA384 : constant Byte_Seq (0 .. 7) :=
@@ -230,13 +308,28 @@ is
    with Pre => OK and DER'First = 0 and Pos <= DER'Last
                and DER'Last < N32'Last;
 
+   --  Parse and validate RSASSA-PSS-params (RFC 4055 3.1 / RFC 5756 / RFC 8446)
+   --  following OID_RSA_PSS inside an AlgorithmIdentifier. Requires matching
+   --  SHA-256/384/512 hashAlgorithm and MGF1 hash, saltLength = digest length,
+   --  optional trailerField = 1, and no trailing bytes. Rejects SHA-1 defaults.
+   procedure Parse_RSA_PSS_Params
+     (DER          : in     Byte_Seq;
+      Pos          : in out N32;
+      Alg_End      : in     N32;
+      Algo         :    out Algorithm_ID;
+      Valid_Params :    out Boolean)
+   with Pre => DER'First = 0
+               and then DER'Last < N32'Last
+               and then Alg_End <= DER'Last + 1
+               and then Pos <= Alg_End;
+
    ----------------------------------------------------------------------------
    --  GeneralName tags (context-specific, RFC 5280 §4.2.1.6)
    ----------------------------------------------------------------------------
    GN_OTHER_NAME   : constant Byte := 16#A0#;  --  [0] constructed
    GN_RFC822_NAME  : constant Byte := 16#81#;  --  [1] IA5String (email)
    GN_DNS_NAME     : constant Byte := 16#82#;  --  [2] IA5String
-   GN_X400_ADDRESS : constant Byte := 16#83#;  --  [3]
+   GN_X400_ADDRESS : constant Byte := 16#A3#;  --  [3] constructed (ORAddress SEQUENCE)
    GN_DIR_NAME     : constant Byte := 16#A4#;  --  [4] constructed
    GN_EDI_NAME     : constant Byte := 16#A5#;  --  [5] constructed
    GN_URI          : constant Byte := 16#86#;  --  [6] IA5String

@@ -119,6 +119,10 @@ begin
    Case_NC ("dot_other",    "ca_dot",   False, "leading-dot constraint is malformed: other domain rejected");
    Case_NC ("dot_cn_sub",   "ca_dot",   False, "leading-dot constraint is malformed: CN-only rejected");
    Case_NC ("dot_cn_apex",  "ca_dot",   False, "leading-dot constraint is malformed: CN-only apex rejected");
+   --  Round 3: >16 SANs (overflow beyond Max_SANs) still enforce permitted & excluded NC
+   Case_NC ("san_17_ok",    "ca_plain", True,  "17th SAN inside permitted");
+   Case_NC ("san_17_bad",   "ca_plain", False, "17th SAN outside permitted rejected");
+   Case_NC ("san_17_excl",  "ca_plain", False, "17th SAN in excluded subtree rejected");
    --  fail-closed on undecodable subtrees
    Case_Malformed ("san_excl", "ca_plain");
    Case_Malformed ("san_bad",  "ca_plain");

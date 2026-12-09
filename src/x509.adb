@@ -40,30 +40,28 @@ is
    function Has_Issuer_CN   (Cert : Certificate) return Boolean is (Cert.S_Issuer_CN.Present);
    function Has_Subject_CN  (Cert : Certificate) return Boolean is (Cert.S_Subject_CN.Present);
 
-   function SAN_Count (Cert : Certificate) return Natural is (Cert.SAN_Num);
+   --  SAN_Count completed in x509.ads private section
    function SAN_DNS   (Cert : Certificate; Index : Positive) return Span is
      (Cert.SANs (Index));
 
-   function IP_SAN_Count (Cert : Certificate) return Natural is
-     (Cert.IP_SAN_Num);
+   --  IP_SAN_Count completed in x509.ads private section
    function IP_SAN (Cert : Certificate; Index : Positive) return Span is
      (Cert.IP_SANs (Index));
 
    function PK_Algorithm  (Cert : Certificate) return Algorithm_ID is (Cert.PK_Algo);
-   function PK_Length      (Cert : Certificate) return N32 is (Cert.PK_Buf_Len);
+   --  PK_Length completed in x509.ads private section
    function PK_Data        (Cert : Certificate) return Byte_Seq is
      (Cert.PK_Buf (0 .. Cert.PK_Buf_Len - 1));
    function RSA_Exponent   (Cert : Certificate) return Unsigned_32 is (Cert.PK_RSA_Exp);
 
    function Sig_Algorithm  (Cert : Certificate) return Algorithm_ID is (Cert.Sig_Algo);
-   function Sig_Length      (Cert : Certificate) return N32 is (Cert.Sig_Buf_Len);
+   --  Sig_Length completed in x509.ads private section
    function Sig_Data        (Cert : Certificate) return Byte_Seq is
      (Cert.Sig_Buf (0 .. Cert.Sig_Buf_Len - 1));
 
    function TBS (Cert : Certificate) return Span is (Cert.S_TBS);
 
-   function Not_Before (Cert : Certificate) return Date_Time is (Cert.Validity_Not_Before);
-   function Not_After  (Cert : Certificate) return Date_Time is (Cert.Validity_Not_After);
+   --  Not_Before / Not_After completed in x509.ads private section
 
    function Is_CA         (Cert : Certificate) return Boolean is (Cert.Ext_Is_CA);
    function Has_Path_Len_Constraint (Cert : Certificate) return Boolean is
@@ -228,7 +226,7 @@ is
    function Has_Path_Len_Without_CA (Cert : Certificate) return Boolean is
      (Cert.Ext_Has_Path_Len and then not Cert.Ext_Is_CA);
 
-   function Is_Structurally_Valid
+   function Is_Structurally_Valid_Ignore_Serial
      (Cert : Certificate;
       Now  : Date_Time) return Boolean
    is
@@ -258,13 +256,24 @@ is
          return False;
       end if;
 
-      --  Must have TBS data for signature verification
-      if not Cert.S_TBS.Present then
+      --  Must carry non-empty public key and signature buffers
+      if Cert.PK_Buf_Len = 0 or else Cert.PK_Buf_Len > Max_PK_Bytes then
+         return False;
+      end if;
+      if Cert.Sig_Buf_Len = 0 or else Cert.Sig_Buf_Len > Max_Sig_Bytes then
+         return False;
+      end if;
+
+      --  Must have TBS and serial spans
+      if not Cert.S_TBS.Present or else not Cert.S_Serial.Present then
          return False;
       end if;
 
       --  Version/extension consistency (RFC 5280 Section 4.1.2.1)
-      --  v1 and v2 certs MUST NOT have extensions
+      --  Only v1..v3 exist; v1 and v2 certs MUST NOT have extensions
+      if Cert.Cert_Version not in 1 .. 3 then
+         return False;
+      end if;
       if Cert.Cert_Version < 3 and then Cert.Has_Extensions then
          return False;
       end if;
@@ -284,29 +293,10 @@ is
          return False;
       end if;
 
-      --  Note: RFC 5280 §4.2.1.3 says conforming CAs MUST mark KU critical,
-      --  but X.509 §8.2.2.3 says if non-critical and recognized, the
-      --  validator SHALL still enforce the bits.  We enforce the bits
-      --  (keyCertSign check below) but don't reject non-critical KU.
-      --  PKITS tests 30, 33 confirm non-critical KU should be accepted.
-
-      --  Note: RFC 5280 §4.2.1.9 says conforming CAs MUST mark BC critical,
-      --  but this is a CA issuance requirement, not a validator requirement.
-      --  X.509 §8.4.2.1: if BC is present with cA=true, treat as CA
-      --  regardless of criticality.  PKITS test 26 confirms this.
-
       --  RFC 5280 §4.2.1.9: pathLen only when cA is TRUE
       if Cert.Ext_Has_Path_Len and then not Cert.Ext_Is_CA then
          return False;
       end if;
-
-      --  (Removed 2026-09-10.) An earlier check here rejected a certificate
-      --  with a non-empty subject whose SAN carried only an rfc822Name.
-      --  RFC 5280 4.2.1.6 says the opposite: when the ONLY identity is an
-      --  alternative name the subject must be empty -- it does not forbid
-      --  a subject DN next to an email-only SAN (S/MIME, PKITS 4.13.2x).
-      --  Server-certificate fitness is Cert_Verify's job (Err_Missing_SAN
-      --  in Mode_WebPKI), not a structural property.
 
       --  keyCertSign in Key Usage requires CA (RFC 5280 Section 4.2.1.3)
       if Has_Key_Cert_Sign_Without_CA (Cert) then
@@ -315,11 +305,6 @@ is
 
       --  RFC 5280 §4.2: Extension criticality enforcement
       if Cert.Bad_Ext_Criticality then
-         return False;
-      end if;
-
-      --  RFC 5280 §4.1.2.2: Serial number validation
-      if Cert.Bad_Serial then
          return False;
       end if;
 
@@ -424,6 +409,15 @@ is
       end if;
 
       return True;
+   end Is_Structurally_Valid_Ignore_Serial;
+
+   function Is_Structurally_Valid
+     (Cert : Certificate;
+      Now  : Date_Time) return Boolean
+   is
+   begin
+      return Is_Structurally_Valid_Ignore_Serial (Cert, Now)
+        and then not Cert.Bad_Serial;
    end Is_Structurally_Valid;
 
    ----------------------------------------------------------------------------
@@ -519,11 +513,13 @@ is
 
 
    function Satisfies_Name_Constraints
-     (Cert       : Certificate;
-      Cert_DER   : Byte_Seq;
-      Issuer     : Certificate;
-      Issuer_DER : Byte_Seq) return Boolean
-   is (Names.Satisfies_Name_Constraints (Cert, Cert_DER, Issuer, Issuer_DER));
+     (Cert           : Certificate;
+      Cert_DER       : Byte_Seq;
+      Issuer         : Certificate;
+      Issuer_DER     : Byte_Seq;
+      Force_Check_CN : Boolean := False) return Boolean
+   is (Names.Satisfies_Name_Constraints
+         (Cert, Cert_DER, Issuer, Issuer_DER, Force_Check_CN));
 
 
 end X509;

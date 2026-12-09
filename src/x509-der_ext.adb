@@ -38,10 +38,6 @@ is
    is
       Y, M, D, Hr, Mn, Sc : Natural;
       Bad : Boolean := False;
-
-      type Month_Days is array (1 .. 12) of Natural;
-      Max_Days : constant Month_Days :=
-        (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31);
    begin
       T := (others => 0);
 
@@ -87,7 +83,7 @@ is
 
       if Bad then return; end if;
       if M not in 1 .. 12 then return; end if;
-      if D < 1 or else D > Max_Days (M) then return; end if;
+      if D < 1 or else D > Days_In_Month (Y, M) then return; end if;
       if Hr > 23 then return; end if;
       if Mn > 59 then return; end if;
       if Sc > 59 then return; end if;
@@ -138,11 +134,25 @@ is
       Parse_Time_Value (DER, Pos, Len, T, OK);
       if not OK then return; end if;
       --  Parse_Time_Value reports a bad calendar field by leaving T zeroed
-      if T.Month = 0 then OK := False; return; end if;
+      if not Is_Valid_Date_Time (T) then OK := False; return; end if;
       pragma Assert (Pos = Start + Len);
       pragma Assert (Pos > Start);
       pragma Assert (Pos > Old_Pos);
    end Parse_Time_TLV;
+
+   procedure Parse_Generalized_Time_TLV
+     (DER  : in     Byte_Seq;
+      Pos  : in out N32;
+      T    :    out Date_Time;
+      OK   : in out Boolean)
+   is
+   begin
+      T := (others => 0);
+      if DER (Pos) /= TAG_GENTIME then
+         OK := False; return;
+      end if;
+      Parse_Time_TLV (DER, Pos, T, OK);
+   end Parse_Generalized_Time_TLV;
 
    ----------------------------------------------------------------------------
    --  Header helpers with published advance
@@ -233,17 +243,19 @@ is
       if Pos > DER'Last then OK := False; return; end if;
       Parse_Length (DER, Pos, OID_Len, OK);
       if not OK then return; end if;
-      if OID_Len = 0 or else not Can_Read (DER, Pos, OID_Len) then
+      if OID_Len = 0 or else not Can_Read (DER, Pos, OID_Len)
+        or else not Is_Canonical_DER_OID (DER, Pos, OID_Len)
+      then
          OK := False; return;
       end if;
       OID_Start := Pos;
       Pos := Pos + OID_Len;
       if Pos > Ext_End then OK := False; return; end if;
 
-      --  critical BOOLEAN DEFAULT FALSE
+      --  critical BOOLEAN DEFAULT FALSE (X.690 11.5: explicit FALSE is non-DER)
       if Pos < Ext_End and then DER (Pos) = TAG_BOOLEAN then
          Parse_Boolean (DER, Pos, Critical, OK);
-         if not OK then return; end if;
+         if not OK or else not Critical then OK := False; return; end if;
          if Pos > Ext_End then OK := False; return; end if;
       end if;
 
@@ -648,12 +660,15 @@ is
       Value :    out Boolean;
       OK    : in out Boolean)
    is
+      B : Byte;
    begin
       Value := False;
       if DER (Pos) /= TAG_BOOLEAN then OK := False; return; end if;
       if not Can_Read (DER, Pos, 3) then OK := False; return; end if;
       if DER (Pos + 1) /= 1 then OK := False; return; end if;
-      Value := DER (Pos + 2) /= 0;
+      B := DER (Pos + 2);
+      if not Is_Canonical_DER_Boolean (B) then OK := False; return; end if;
+      Value := (B = 16#FF#);
       Pos := Pos + 3;
    end Parse_Boolean;
 

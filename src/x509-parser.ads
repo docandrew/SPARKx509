@@ -12,7 +12,14 @@ is
       Cert :    out Certificate;
       OK   :    out Boolean)
    with Pre  => DER'First = 0 and DER'Last < N32'Last,
-        Post => (if OK then Is_Valid (Cert)
-                              and Spans_Valid (Cert, DER'Last));
+        Post => (if OK then
+                   Is_Valid (Cert)
+                   and then Spans_Valid (Cert, DER'Last)
+                   and then SAN_Count (Cert) <= Max_SANs
+                   and then IP_SAN_Count (Cert) <= Max_SANs
+                   and then PK_Length (Cert) <= Max_PK_Bytes
+                   and then Sig_Length (Cert) <= Max_Sig_Bytes
+                   and then Is_Valid_Date_Time (Not_Before (Cert))
+                   and then Is_Valid_Date_Time (Not_After (Cert)));
 
 end X509.Parser;

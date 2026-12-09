@@ -72,7 +72,18 @@ is
       V   :    out OCSP_View;
       OK  :    out Boolean)
    with Pre  => DER'First = 0 and DER'Last < N32'Last,
-        Post => (if OK then Is_Valid (V) and Spans_Valid (V, DER'Last));
+        Post => (if OK then
+                   Is_Valid (V)
+                   and then Spans_Valid (V, DER'Last)
+                   and then (Has_Basic_Response (V) = (Status (V) = Successful))
+                   and then Response_Count (V) <= Max_Single_Responses
+                   and then Embedded_Cert_Count (V) <= Max_Embedded_Certs
+                   and then (if Has_Basic_Response (V) then
+                               TBS (V).Present
+                               and then Responder_ID (V).Present
+                               and then Sig_Length (V) > 0
+                               and then Sig_Length (V) <= Max_Sig_Bytes
+                               and then Is_Valid_Date_Time (Produced_At (V))));
 
    function Status (V : OCSP_View) return Response_Status;
 
