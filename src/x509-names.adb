@@ -243,6 +243,8 @@ is
                Octet := 0;
                Have_Digit := False;
             elsif Hostname (I) in '0' .. '9' then
+               --  Reject leading zeros in decimal octets (e.g. "010.0.0.1")
+               if Have_Digit and then Octet = 0 then return; end if;
                Have_Digit := True;
                Octet := Octet * 10 +
                   (Character'Pos (Hostname (I)) - Character'Pos ('0'));
@@ -309,7 +311,8 @@ is
          Val     : Natural range 0 .. 65535 := 0;
          Chars   : Natural range 0 .. 4 := 0;
          I       : Positive := Hostname'First;
-         Prev_Colon : Boolean := False;
+         Prev_Colon    : Boolean := False;
+         Leading_Colon : Boolean := False;
       begin
          IP_Bytes := (others => 0);
          OK := False;
@@ -323,6 +326,7 @@ is
             pragma Loop_Variant (Increases => I);
 
             if Hostname (I) = ':' then
+               Leading_Colon := False;
                if Prev_Colon then
                   --  This is the second ':' of '::'
                   if DC_Idx >= 0 then return; end if;  --  duplicate ::
@@ -336,8 +340,8 @@ is
                      G_Count := G_Count + 1;
                      Val := 0; Chars := 0;
                   elsif I = Hostname'First then
-                     --  Leading ':' — could be start of '::'
-                     null;
+                     --  Leading ':' MUST be immediately followed by second ':'
+                     Leading_Colon := True;
                   else
                      --  Empty group (e.g. "1::2:") — invalid
                      return;
@@ -345,6 +349,8 @@ is
                   Prev_Colon := True;
                end if;
             elsif Hostname (I) in '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' then
+               --  Reject single leading colon (":1:2:...")
+               if Leading_Colon then return; end if;
                Prev_Colon := False;
                if Chars >= 4 then return; end if;
                declare
@@ -362,6 +368,9 @@ is
             I := I + 1;
          end loop;
 
+         --  Reject trailing single colon (e.g. "1:2:3:4:5:6:7:8:" or "1::2:")
+         if Prev_Colon then return; end if;
+
          --  Final group
          if Chars > 0 then
             if G_Count > 7 then return; end if;
@@ -372,7 +381,8 @@ is
          if DC_Idx < 0 then
             if G_Count /= 8 then return; end if;
          else
-            if G_Count > 8 then return; end if;
+            --  RFC 4291: '::' must compress at least one 16-bit group
+            if G_Count > 7 then return; end if;
          end if;
 
          --  Expand groups into 16 bytes
@@ -460,9 +470,17 @@ is
       end IP6_SAN_Matches;
 
    begin  --  Matches_Hostname
-      if not Cert.Valid_Flag then
+      if not Cert.Valid_Flag or else Hostname'Length = 0 then
          return False;
       end if;
+      --  A requested peer hostname MUST never contain a wildcard '*'.
+      for I in Hostname'Range loop
+         pragma Loop_Invariant
+           (for all J in Hostname'First .. I - 1 => Hostname (J) /= '*');
+         if Hostname (I) = '*' then
+            return False;
+         end if;
+      end loop;
 
       --  If hostname is an IPv4 address, match against IP SANs only
       if Is_IPv4_String then
@@ -481,6 +499,47 @@ is
                   return True;
                end if;
             end loop;
+            --  Walk overflow IP SANs (> Max_SANs) directly from SAN_Ext_Value
+            if Cert.IP_SAN_Num >= Max_SANs
+               and then Cert.SAN_Ext_Value.Present
+               and then Cert.SAN_Ext_Value.First <= Cert.SAN_Ext_Value.Last
+               and then Can_Read (DER, Cert.SAN_Ext_Value.First,
+                                  Cert.SAN_Ext_Value.Last -
+                                    Cert.SAN_Ext_Value.First + 1)
+            then
+               declare
+                  P : N32 := Cert.SAN_Ext_Value.First;
+                  E : constant N32 := Cert.SAN_Ext_Value.Last;
+               begin
+                  while P <= E and then P <= DER'Last loop
+                     pragma Loop_Variant (Increases => P);
+                     pragma Loop_Invariant (P <= DER'Last);
+                     pragma Loop_Invariant (DER'Last < N32'Last);
+                     declare
+                        Tag     : constant Byte := DER (P);
+                        GN_Len  : N32;
+                        Len_OK  : Boolean := True;
+                        Saved_P : constant N32 := P with Ghost;
+                     begin
+                        P := P + 1;
+                        if P > DER'Last then exit; end if;
+                        Parse_Length (DER, P, GN_Len, Len_OK);
+                        if not Len_OK then exit; end if;
+                        if not Can_Read (DER, P, GN_Len) then exit; end if;
+                        pragma Assert (P > Saved_P);
+                        if Tag = GN_IP_ADDRESS and then GN_Len = 4 then
+                           if IP_SAN_Matches
+                                ((First => P, Last => P + 3, Present => True),
+                                 IP4)
+                           then
+                              return True;
+                           end if;
+                        end if;
+                        P := P + GN_Len;
+                     end;
+                  end loop;
+               end;
+            end if;
             return False;
          end;
       end if;
@@ -503,6 +562,46 @@ is
                   return True;
                end if;
             end loop;
+            if Cert.IP_SAN_Num >= Max_SANs
+               and then Cert.SAN_Ext_Value.Present
+               and then Cert.SAN_Ext_Value.First <= Cert.SAN_Ext_Value.Last
+               and then Can_Read (DER, Cert.SAN_Ext_Value.First,
+                                  Cert.SAN_Ext_Value.Last -
+                                    Cert.SAN_Ext_Value.First + 1)
+            then
+               declare
+                  P : N32 := Cert.SAN_Ext_Value.First;
+                  E : constant N32 := Cert.SAN_Ext_Value.Last;
+               begin
+                  while P <= E and then P <= DER'Last loop
+                     pragma Loop_Variant (Increases => P);
+                     pragma Loop_Invariant (P <= DER'Last);
+                     pragma Loop_Invariant (DER'Last < N32'Last);
+                     declare
+                        Tag     : constant Byte := DER (P);
+                        GN_Len  : N32;
+                        Len_OK  : Boolean := True;
+                        Saved_P : constant N32 := P with Ghost;
+                     begin
+                        P := P + 1;
+                        if P > DER'Last then exit; end if;
+                        Parse_Length (DER, P, GN_Len, Len_OK);
+                        if not Len_OK then exit; end if;
+                        if not Can_Read (DER, P, GN_Len) then exit; end if;
+                        pragma Assert (P > Saved_P);
+                        if Tag = GN_IP_ADDRESS and then GN_Len = 16 then
+                           if IP6_SAN_Matches
+                                ((First => P, Last => P + 15, Present => True),
+                                 IP6)
+                           then
+                              return True;
+                           end if;
+                        end if;
+                        P := P + GN_Len;
+                     end;
+                  end loop;
+               end;
+            end if;
             return False;
          end;
       end if;
@@ -518,6 +617,7 @@ is
       --  extension to find all dNSName entries.
       if Cert.SAN_Num >= Max_SANs
          and then Cert.SAN_Ext_Value.Present
+         and then Cert.SAN_Ext_Value.First <= Cert.SAN_Ext_Value.Last
          and then Can_Read (DER, Cert.SAN_Ext_Value.First,
                             Cert.SAN_Ext_Value.Last -
                                Cert.SAN_Ext_Value.First + 1)
@@ -526,7 +626,7 @@ is
             P   : N32 := Cert.SAN_Ext_Value.First;
             E   : constant N32 := Cert.SAN_Ext_Value.Last;
          begin
-            while P < E and then P <= DER'Last loop
+            while P <= E and then P <= DER'Last loop
                pragma Loop_Variant (Increases => P);
                pragma Loop_Invariant (P <= DER'Last);
                pragma Loop_Invariant (DER'Last < N32'Last);
@@ -635,7 +735,7 @@ is
             return True;
          end if;
          if not Can_Read (DER, CN.First, CN_Len) then
-            return True;  --  can't read CN, don't enforce
+            return False;  --  fail closed on unreadable CN span
          end if;
 
          --  Check stored DNS SANs first (fast path)
@@ -661,7 +761,7 @@ is
                P   : N32 := Cert.SAN_Ext_Value.First;
                E   : constant N32 := Cert.SAN_Ext_Value.Last;
             begin
-               while P < E and then P <= DER'Last loop
+               while P <= E and then P <= DER'Last loop
                   pragma Loop_Variant (Increases => P);
                   pragma Loop_Invariant (P <= DER'Last);
                   pragma Loop_Invariant (DER'Last < N32'Last);
@@ -854,7 +954,8 @@ is
          return Normalized_String_Equal (D1, S1, L1, D2, S2, L2);
       end if;
 
-      --  Non-string: byte-exact comparison
+      --  Non-string: tags AND bytes must match (RFC 5280 7.1)
+      if Tag1 /= Tag2 then return False; end if;
       if L1 /= L2 then return False; end if;
       if L1 = 0 then return True; end if;
       if not Can_Read (D1, S1, L1) then return False; end if;
@@ -904,35 +1005,45 @@ is
       P := P + 1;
       if P > DER'Last then return; end if;
       Parse_Length (DER, P, Set_Len, Loc_OK);
-      if not Loc_OK or else not Can_Read (DER, P, Set_Len) then
+      if not Loc_OK or else Set_Len = 0
+        or else not Can_Read (DER, P, Set_Len)
+        or else P + Set_Len > E
+      then
          return;
       end if;
       Set_End := P + Set_Len;
       --  SEQUENCE inside SET
-      if P > DER'Last or else DER (P) /= TAG_SEQUENCE then return; end if;
+      if P >= Set_End or else P > DER'Last or else DER (P) /= TAG_SEQUENCE then
+         return;
+      end if;
       P := P + 1;
       if P > DER'Last then return; end if;
       Parse_Length (DER, P, Seq_Len, Loc_OK);
       if not Loc_OK or else Seq_Len = 0 then return; end if;
-      if not Can_Read (DER, P, Seq_Len) then return; end if;
+      if not Can_Read (DER, P, Seq_Len) or else P + Seq_Len > Set_End then
+         return;
+      end if;
       End_Of_First_ATV := P + Seq_Len;
       --  OID
-      if P > DER'Last or else DER (P) /= TAG_OID then return; end if;
+      if P >= End_Of_First_ATV or else P > DER'Last or else DER (P) /= TAG_OID then
+         return;
+      end if;
       P := P + 1;
       if P > DER'Last then return; end if;
       Parse_Length (DER, P, OL, Loc_OK);
-      if not Loc_OK then return; end if;
+      if not Loc_OK or else OL = 0 then return; end if;
       OID_S := P;
       OID_L := OL;
       Skip (DER, P, OL, Loc_OK);
-      if not Loc_OK then return; end if;
+      if not Loc_OK or else P >= End_Of_First_ATV then return; end if;
       --  Value (any tag)
       if P > DER'Last then return; end if;
       Val_Tag := DER (P);
       P := P + 1;
       if P > DER'Last then return; end if;
       Parse_Length (DER, P, VL, Loc_OK);
-      if not Loc_OK then return; end if;
+      if not Loc_OK or else not Can_Read (DER, P, VL) then return; end if;
+      if P + VL /= End_Of_First_ATV then return; end if;
       Val_S := P;
       Val_L := VL;
       --  Multi-valued check: bytes remain in the SET past the first
@@ -958,6 +1069,13 @@ is
       IS_Len : N32;
    begin  --  DN_Spans_Equal
       if not Cert_Issuer.Present or not Issuer_Subj.Present then
+         return False;
+      end if;
+      if Cert_Issuer.Last < Cert_Issuer.First
+        or else Issuer_Subj.Last < Issuer_Subj.First
+        or else Cert_Issuer.Last > Cert_DER'Last
+        or else Issuer_Subj.Last > Issuer_DER'Last
+      then
          return False;
       end if;
       CI_Len := Span_Length (Cert_Issuer);
@@ -988,10 +1106,7 @@ is
          end;
       end if;
 
-      --  Both empty = match
-      if CI_Len = 0 and IS_Len = 0 then
-         return True;
-      end if;
+      --  Both empty = unreachable with First <= Last above, fail closed
       if CI_Len = 0 or IS_Len = 0 then
          return False;
       end if;
@@ -1107,10 +1222,11 @@ is
    is (DN_Spans_Equal (Cert_DER, Cert.S_Issuer_Raw, Issuer_DER, Issuer.S_Subject_Raw));
 
    function Satisfies_Name_Constraints
-     (Cert       : Certificate;
-      Cert_DER   : Byte_Seq;
-      Issuer     : Certificate;
-      Issuer_DER : Byte_Seq) return Boolean
+     (Cert           : Certificate;
+      Cert_DER       : Byte_Seq;
+      Issuer         : Certificate;
+      Issuer_DER     : Byte_Seq;
+      Force_Check_CN : Boolean := False) return Boolean
    is
       --  Case-insensitive lower-case conversion for a Byte
 
@@ -1315,11 +1431,43 @@ is
       function DNS_Subtrees_Well_Formed (Subtrees : Span) return Boolean
       with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
       is
+         --  Verify an IP netmask is contiguous 1-bits followed by 0-bits
+         --  (RFC 5280 4.2.1.10 / RFC 4632 CIDR prefix mask).
+         function Contiguous_Mask (Start, Len : N32) return Boolean
+         with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
+                     and Len in 4 | 16 and Can_Read (Issuer_DER, Start, Len)
+         is
+            Seen_Zero : Boolean := False;
+         begin
+            for I in N32 range 0 .. Len - 1 loop
+               pragma Loop_Invariant (Start + I <= Issuer_DER'Last);
+               declare
+                  B : constant Byte := Issuer_DER (Start + I);
+               begin
+                  if Seen_Zero then
+                     if B /= 0 then return False; end if;
+                  elsif B /= 16#FF# then
+                     Seen_Zero := True;
+                     --  Valid transition byte: 0x00, 0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE
+                     if B not in 16#00# | 16#80# | 16#C0# | 16#E0#
+                               | 16#F0# | 16#F8# | 16#FC# | 16#FE#
+                     then
+                        return False;
+                     end if;
+                  end if;
+               end;
+            end loop;
+            return True;
+         end Contiguous_Mask;
+
          P     : N32;
          S_End : N32;
       begin
          if not Subtrees.Present then
             return True;
+         end if;
+         if Subtrees.Last < Subtrees.First or else Subtrees.Last > Issuer_DER'Last then
+            return False;
          end if;
          P := Subtrees.First;
          S_End := Subtrees.Last + 1;
@@ -1342,34 +1490,67 @@ is
                   return False;
                end if;
                Parse_Length (Issuer_DER, GS_P, GS_Len, GS_OK);
-               if not GS_OK or else not Can_Read (Issuer_DER, GS_P, GS_Len)
+               if not GS_OK or else GS_Len = 0
+                 or else not Can_Read (Issuer_DER, GS_P, GS_Len)
                then
                   return False;
                end if;
                GS_End := GS_P + GS_Len;
-               if GS_End <= P then
+               if GS_End <= P or else GS_End > S_End then
                   return False;
                end if;
-               if GS_P <= Issuer_DER'Last
-                  and then Issuer_DER (GS_P) = GN_DNS_NAME
-               then
-                  declare
-                     DN_Len : N32;
-                     DN_OK  : Boolean := True;
-                     DN_P   : N32 := GS_P + 1;
-                  begin
-                     if DN_P > Issuer_DER'Last then
-                        return False;
-                     end if;
-                     Parse_Length (Issuer_DER, DN_P, DN_Len, DN_OK);
-                     if not DN_OK or else DN_Len = 0
-                        or else not Can_Read (Issuer_DER, DN_P, DN_Len)
-                        or else Issuer_DER (DN_P) = 16#2E#
+               --  Parse the single GeneralName base inside GeneralSubtree.
+               --  RFC 5280 4.2.1.10 forbids minimum/maximum fields in X.509;
+               --  requiring Base_P + Base_Len = GS_End rejects them and any trailing garbage.
+               declare
+                  Base_Tag : constant Byte := Issuer_DER (GS_P);
+                  Base_Len : N32;
+                  Base_OK  : Boolean := True;
+                  Base_P   : N32 := GS_P + 1;
+               begin
+                  if Base_P > Issuer_DER'Last then
+                     return False;
+                  end if;
+                  Parse_Length (Issuer_DER, Base_P, Base_Len, Base_OK);
+                  if not Base_OK
+                    or else not Can_Read (Issuer_DER, Base_P, Base_Len)
+                    or else Base_P + Base_Len /= GS_End
+                  then
+                     return False;
+                  end if;
+                  if Base_Tag = GN_DNS_NAME then
+                     if Base_Len = 0
+                       or else Issuer_DER (Base_P) = 16#2E#
+                       or else Issuer_DER (Base_P + Base_Len - 1) = 16#2E#
                      then
                         return False;
                      end if;
-                  end;
-               end if;
+                     --  Reject wildcards ('*') and empty labels ("..") in dNSName constraints
+                     for K in N32 range 0 .. Base_Len - 1 loop
+                        pragma Loop_Invariant (Base_P + K <= Issuer_DER'Last);
+                        if Issuer_DER (Base_P + K) = 16#2A# then
+                           return False;
+                        end if;
+                        if Issuer_DER (Base_P + K) = 16#2E# and then K > 0
+                          and then Issuer_DER (Base_P + K - 1) = 16#2E#
+                        then
+                           return False;
+                        end if;
+                     end loop;
+                  elsif Base_Tag = GN_IP_ADDRESS then
+                     if Base_Len = 8 then
+                        if not Contiguous_Mask (Base_P + 4, 4) then
+                           return False;
+                        end if;
+                     elsif Base_Len = 32 then
+                        if not Contiguous_Mask (Base_P + 16, 16) then
+                           return False;
+                        end if;
+                     else
+                        return False;
+                     end if;
+                  end if;
+               end;
                P := GS_End;
             end;
          end loop;
@@ -1597,7 +1778,8 @@ is
         (Name_First : N32;   --  name content start in Cert_DER
          Name_Len   : N32;
          Cons_First : N32;   --  constraint content start in Issuer_DER
-         Cons_Len   : N32) return Boolean
+         Cons_Len   : N32;
+         Excluded   : Boolean) return Boolean
       with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
                   and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
       is
@@ -1611,7 +1793,7 @@ is
          if not Can_Read (Cert_DER, Name_First, Name_Len)
            or else not Can_Read (Issuer_DER, Cons_First, Cons_Len)
          then
-            return False;
+            return Excluded;
          end if;
          declare
             P1 : N32 := Name_First;
@@ -1650,14 +1832,14 @@ is
                             OID_S2, OID_L2, VT2, VS2, VL2, SE2, MV2, OK2);
                   pragma Warnings (On, """SE2"" is set by ""Next_ATV"" but not used");
                   if not OK1 or not OK2 or MV1 or MV2 then
-                     return False;
+                     return Excluded;
                   end if;
                   if P1 <= Old_P1 or P2 <= Old_P2 then
-                     return False;
+                     return Excluded;
                   end if;
                end;
                if Fuel = 0 then
-                  return False;
+                  return Excluded;
                end if;
                Fuel := Fuel - 1;
                if OID_L1 /= OID_L2 then
@@ -1674,7 +1856,7 @@ is
                      if I > Cert_DER'Last - OID_S1
                         or else I > Issuer_DER'Last - OID_S2
                      then
-                        return False;
+                        return Excluded;
                      elsif Cert_DER (OID_S1 + I) /= Issuer_DER (OID_S2 + I) then
                         return False;
                      end if;
@@ -1683,7 +1865,7 @@ is
                if (VL1 > 0 and then not Can_Read (Cert_DER, VS1, VL1))
                   or (VL2 > 0 and then not Can_Read (Issuer_DER, VS2, VL2))
                then
-                  return False;
+                  return Excluded;
                end if;
                if not Attr_Value_Equal
                  (Cert_DER, VT1, VS1, VL1,
@@ -1730,7 +1912,8 @@ is
         (DN_First   : N32;   --  name content start in Cert_DER
          DN_Len     : N32;   --  name content length
          Cons_First : N32;   --  constraint [4] content start in Issuer_DER
-         Cons_Len   : N32)   --  constraint [4] content length
+         Cons_Len   : N32;   --  constraint [4] content length
+         Excluded   : Boolean)
         return Boolean
       with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
                   and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
@@ -1740,15 +1923,16 @@ is
       begin
          Name_Content (Issuer_DER, Cons_First, Cons_Len, CF, CL, C_OK);
          if not C_OK then
-            return False;
+            return Excluded;
          end if;
-         return DN_In_Subtree (DN_First, DN_Len, CF, CL);
+         return DN_In_Subtree (DN_First, DN_Len, CF, CL, Excluded);
       end DirName_Matches_Constraint;
 
       function Any_DirName_Constraint_Matches
         (Subtrees : Span;
          DN_First : N32;
-         DN_Len   : N32) return Boolean
+         DN_Len   : N32;
+         Excluded : Boolean) return Boolean
       with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
                   and Cert_DER'First = 0 and Cert_DER'Last < N32'Last
       is
@@ -1769,7 +1953,7 @@ is
             pragma Loop_Invariant (P >= Issuer_DER'First and P < S_End);
             pragma Loop_Variant (Decreases => S_End - P);
             if Issuer_DER (P) /= TAG_SEQUENCE then
-               exit;
+               return Excluded;
             end if;
             declare
                GS_Len : N32;
@@ -1778,13 +1962,13 @@ is
                Old_P  : constant N32 := P with Ghost;
             begin
                GS_P := P + 1;
-               if GS_P > Issuer_DER'Last then exit; end if;
+               if GS_P > Issuer_DER'Last then return Excluded; end if;
                Parse_Length (Issuer_DER, GS_P, GS_Len, GS_OK);
                if not GS_OK or else not Can_Read (Issuer_DER, GS_P, GS_Len)
                then
-                  exit;
+                  return Excluded;
                end if;
-               if GS_P + GS_Len <= P then exit; end if;
+               if GS_P + GS_Len <= P then return Excluded; end if;
                pragma Assert (GS_P + GS_Len > Old_P);
                --  directoryName (GN_DIR_NAME)
                if GS_P <= Issuer_DER'Last
@@ -1795,17 +1979,19 @@ is
                      DN_OKC  : Boolean := True;
                      DN_PC   : N32 := GS_P + 1;
                   begin
-                     if DN_PC <= Issuer_DER'Last then
-                        Parse_Length (Issuer_DER, DN_PC, DN_LenC, DN_OKC);
-                        if DN_OKC and then DN_LenC > 0
-                           and then Can_Read (Issuer_DER, DN_PC, DN_LenC)
-                        then
-                           if DirName_Matches_Constraint
-                                (DN_First, DN_Len, DN_PC, DN_LenC)
-                           then
-                              return True;
-                           end if;
-                        end if;
+                     if DN_PC > Issuer_DER'Last then
+                        return Excluded;
+                     end if;
+                     Parse_Length (Issuer_DER, DN_PC, DN_LenC, DN_OKC);
+                     if not DN_OKC or else DN_LenC = 0
+                        or else not Can_Read (Issuer_DER, DN_PC, DN_LenC)
+                     then
+                        return Excluded;
+                     end if;
+                     if DirName_Matches_Constraint
+                          (DN_First, DN_Len, DN_PC, DN_LenC, Excluded)
+                     then
+                        return True;
                      end if;
                   end;
                end if;
@@ -2140,7 +2326,11 @@ is
                   return False;
                end if;
                Fuel := Fuel - 1;
-               if not MV and then OID_L = EMAIL_OID'Length
+               --  Fail closed on multi-valued RDNs when rfc822Name constraints apply
+               if MV then
+                  return False;
+               end if;
+               if OID_L = EMAIL_OID'Length
                  and then Can_Read (Cert_DER, OID_S, OID_L)
                  and then OID_L - 1 <= Cert_DER'Last - OID_S
                then
@@ -2218,30 +2408,6 @@ is
          end if;
       end if;
 
-      --  DNS/IP name constraints must be evaluated against every name of the
-      --  constrained type.  The Certificate record stores only Max_SANs DNS
-      --  and IP SANs, so fail closed until this path walks overflow SANs
-      --  directly from SAN_Ext_Value as Matches_Hostname does.
-      if ((Issuer.S_Excluded_Subtrees.Present
-             and then Has_DNS_Constraints (Issuer.S_Excluded_Subtrees))
-          or else
-          (Issuer.S_Permitted_Subtrees.Present
-             and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)))
-         and then Cert.SAN_Num > Max_SANs
-      then
-         return False;
-      end if;
-
-      if ((Issuer.S_Excluded_Subtrees.Present
-             and then Has_IP_Constraints (Issuer.S_Excluded_Subtrees))
-          or else
-          (Issuer.S_Permitted_Subtrees.Present
-             and then Has_IP_Constraints (Issuer.S_Permitted_Subtrees)))
-         and then Cert.IP_SAN_Num > Max_SANs
-      then
-         return False;
-      end if;
-
       --  Undecodable subtrees reject the certificate (see
       --  DNS_Subtrees_Well_Formed): never let a walker's silent stop
       --  read as "no constraint applies".
@@ -2251,108 +2417,33 @@ is
          return False;
       end if;
 
-      --  Check excluded subtrees: cert DNS names must NOT match any
-      if Issuer.S_Excluded_Subtrees.Present then
-         for I in 1 .. Cert.SAN_Num loop
-            if I <= Max_SANs and then Cert.SANs (I).Present then
-               if Any_DNS_Constraint_Matches
-                    (Issuer.S_Excluded_Subtrees, Cert.SANs (I),
-                     Excluded => True)
-               then
-                  return False;
-               end if;
-            end if;
-         end loop;
-         --  Check Subject CN against excluded DNS only when no SANs
-         --  (modern WebPKI: when SAN exists, CN is ignored for NC)
-         if Cert.SAN_Num = 0
-            and then Cert.IP_SAN_Num = 0
-            and then Cert.S_Subject_CN.Present
-         then
-            if Any_DNS_Constraint_Matches
-                 (Issuer.S_Excluded_Subtrees, Cert.S_Subject_CN,
-                  Excluded => True)
-            then
-               return False;
-            end if;
-         end if;
-         --  Check IP SANs against excluded IP constraints
-         for I in 1 .. Cert.IP_SAN_Num loop
-            if I <= Max_SANs and then Cert.IP_SANs (I).Present then
-               if Any_IP_Constraint_Matches
-                    (Issuer.S_Excluded_Subtrees, Cert.IP_SANs (I))
-               then
-                  return False;
-               end if;
-            end if;
-         end loop;
-      end if;
-
-      --  Check permitted subtrees: if there are DNS constraints AND
-      --  the cert has DNS names, EVERY DNS name must match at least
-      --  one permitted constraint.
-      --  (RFC 5280 §4.2.1.10: all names of the constrained type must
-      --  fall within the permitted subtrees.)
-      if Issuer.S_Permitted_Subtrees.Present
-         and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)
-         and then Cert.SAN_Num > 0
-      then
-         for I in 1 .. Cert.SAN_Num loop
-            if I <= Max_SANs and then Cert.SANs (I).Present then
-               if not Any_DNS_Constraint_Matches
-                    (Issuer.S_Permitted_Subtrees, Cert.SANs (I),
-                     Excluded => False)
-               then
-                  return False;
-               end if;
-            end if;
-         end loop;
-      end if;
-
-      --  Permitted dNSName subtrees also bind a CN-only leaf. Hostname
-      --  matching falls back to the Subject CN when an end-entity
-      --  certificate has no SANs (Matches_Hostname), so the CN is the
-      --  name being asserted and MUST fall within the permitted subtrees,
-      --  exactly as a dNSName SAN would. Mirrors the excluded-subtree CN
-      --  check above; before this a CN-only leaf bypassed permitted
-      --  subtrees. End-entity only: a CA's CN is never a host name
-      --  (x509-limbo nc-forbids-alternate-chain-ica).
-      if Issuer.S_Permitted_Subtrees.Present
-         and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)
-         and then not Is_CA (Cert)
-         and then Cert.SAN_Num = 0
+      --  Check Subject CN against DNS constraints when no DNS/IP SANs exist.
+      --  When Force_Check_CN is True (leaf cert, including CA-as-leaf under
+      --  Mode_RFC5280), permitted dNSName subtrees bind the CN as well.
+      if Cert.SAN_Num = 0
          and then Cert.IP_SAN_Num = 0
          and then Cert.S_Subject_CN.Present
       then
-         if not Any_DNS_Constraint_Matches
-              (Issuer.S_Permitted_Subtrees, Cert.S_Subject_CN,
-               Excluded => False)
+         if Issuer.S_Excluded_Subtrees.Present
+           and then Any_DNS_Constraint_Matches
+                      (Issuer.S_Excluded_Subtrees, Cert.S_Subject_CN,
+                       Excluded => True)
+         then
+            return False;
+         end if;
+         if Issuer.S_Permitted_Subtrees.Present
+           and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)
+           and then (not Is_CA (Cert) or else Force_Check_CN)
+           and then not Any_DNS_Constraint_Matches
+                          (Issuer.S_Permitted_Subtrees, Cert.S_Subject_CN,
+                           Excluded => False)
          then
             return False;
          end if;
       end if;
 
-      --  Check permitted subtrees: if there are IP constraints AND
-      --  the cert has IP SANs, EVERY IP SAN must match at least one
-      --  permitted constraint.
-      if Issuer.S_Permitted_Subtrees.Present
-         and then Has_IP_Constraints (Issuer.S_Permitted_Subtrees)
-         and then Cert.IP_SAN_Num > 0
-      then
-         for I in 1 .. Cert.IP_SAN_Num loop
-            if I <= Max_SANs and then Cert.IP_SANs (I).Present then
-               if not Any_IP_Constraint_Matches
-                    (Issuer.S_Permitted_Subtrees, Cert.IP_SANs (I))
-               then
-                  return False;
-               end if;
-            end if;
-         end loop;
-      end if;
-
-      --  Check directoryName constraints by walking the SAN extension DER
-      --  directoryName constraints apply to the subject DN itself
-      --  (RFC 5280 6.1.3 (b)) and to every dirName SAN.
+      --  Check directoryName constraints against the subject DN itself
+      --  (RFC 5280 6.1.3 (b)).
       declare
          Any_Dir : constant Boolean :=
            (Issuer.S_Excluded_Subtrees.Present
@@ -2370,14 +2461,16 @@ is
          then
             if Issuer.S_Excluded_Subtrees.Present
               and then Any_DirName_Constraint_Matches
-                (Issuer.S_Excluded_Subtrees, Subj.First, Span_Length (Subj))
+                (Issuer.S_Excluded_Subtrees, Subj.First, Span_Length (Subj),
+                 Excluded => True)
             then
                return False;
             end if;
             if Issuer.S_Permitted_Subtrees.Present
               and then Has_DirName_Constraints (Issuer.S_Permitted_Subtrees)
               and then not Any_DirName_Constraint_Matches
-                (Issuer.S_Permitted_Subtrees, Subj.First, Span_Length (Subj))
+                (Issuer.S_Permitted_Subtrees, Subj.First, Span_Length (Subj),
+                 Excluded => False)
             then
                return False;
             end if;
@@ -2396,52 +2489,109 @@ is
          return False;
       end if;
 
-      --  One pass over the SAN list for the forms that live only there:
-      --  dirName [4], rfc822Name [1], uniformResourceIdentifier [6].
-      if Cert.SAN_Ext_Value.Present
-         and then Can_Read (Cert_DER, Cert.SAN_Ext_Value.First,
-                            Span_Length (Cert.SAN_Ext_Value))
-      then
+      --  Complete, fail-closed pass over EVERY GeneralName in SAN_Ext_Value:
+      --  enforces DNS (including > Max_SANs!), IP (including > Max_SANs!),
+      --  dirName, rfc822Name, URI, and rejects unsupported constrained tags.
+      if Cert.SAN_Ext_Value.Present then
+         if Cert.SAN_Ext_Value.Last < Cert.SAN_Ext_Value.First
+           or else Cert.SAN_Ext_Value.Last > Cert_DER'Last
+           or else not Can_Read (Cert_DER, Cert.SAN_Ext_Value.First,
+                                 Span_Length (Cert.SAN_Ext_Value))
+         then
+            return False;
+         end if;
          declare
-            SP    : N32 := Cert.SAN_Ext_Value.First;
-            SE    : constant N32 := Cert.SAN_Ext_Value.Last;
+            Has_Perm_DNS : constant Boolean :=
+              Issuer.S_Permitted_Subtrees.Present
+              and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees);
+            Has_Perm_IP  : constant Boolean :=
+              Issuer.S_Permitted_Subtrees.Present
+              and then Has_IP_Constraints (Issuer.S_Permitted_Subtrees);
+            Has_Perm_Dir : constant Boolean :=
+              Issuer.S_Permitted_Subtrees.Present
+              and then Has_DirName_Constraints (Issuer.S_Permitted_Subtrees);
+            SP           : N32 := Cert.SAN_Ext_Value.First;
+            S_End        : constant N32 := Cert.SAN_Ext_Value.Last + 1;
          begin
-            while SP < SE and then SP <= Cert_DER'Last loop
+            while SP < S_End and then SP <= Cert_DER'Last loop
                pragma Loop_Variant (Increases => SP);
                pragma Loop_Invariant (SP <= Cert_DER'Last);
                pragma Loop_Invariant (Cert_DER'Last < N32'Last);
+               pragma Loop_Invariant (S_End <= Cert_DER'Last + 1);
                declare
                   ST     : constant Byte := Cert_DER (SP);
                   SL     : N32;
                   SL_OK  : Boolean := True;
                   SL_P   : N32 := SP + 1;
                begin
-                  if SL_P > Cert_DER'Last then exit; end if;
+                  if SL_P > Cert_DER'Last then return False; end if;
                   Parse_Length (Cert_DER, SL_P, SL, SL_OK);
-                  if not SL_OK or SL = 0 then exit; end if;
-                  if not Can_Read (Cert_DER, SL_P, SL) then exit; end if;
-                  if SL_P + SL <= SP then exit; end if;
-                  if ST = GN_DIR_NAME then
+                  if not SL_OK or else SL = 0 then return False; end if;
+                  if not Can_Read (Cert_DER, SL_P, SL) then return False; end if;
+                  if SL_P + SL <= SP or else SL_P + SL > S_End then
+                     return False;
+                  end if;
+
+                  if ST = GN_DNS_NAME then
+                     declare
+                        DNS_Span : constant Span :=
+                          (First => SL_P, Last => SL_P + SL - 1, Present => True);
+                     begin
+                        if Issuer.S_Excluded_Subtrees.Present
+                          and then Any_DNS_Constraint_Matches
+                                     (Issuer.S_Excluded_Subtrees, DNS_Span,
+                                      Excluded => True)
+                        then
+                           return False;
+                        end if;
+                        if Has_Perm_DNS
+                          and then not Any_DNS_Constraint_Matches
+                                         (Issuer.S_Permitted_Subtrees, DNS_Span,
+                                          Excluded => False)
+                        then
+                           return False;
+                        end if;
+                     end;
+                  elsif ST = GN_IP_ADDRESS then
+                     declare
+                        IP_Span : constant Span :=
+                          (First => SL_P, Last => SL_P + SL - 1, Present => True);
+                     begin
+                        if Issuer.S_Excluded_Subtrees.Present
+                          and then Any_IP_Constraint_Matches
+                                     (Issuer.S_Excluded_Subtrees, IP_Span)
+                        then
+                           return False;
+                        end if;
+                        if Has_Perm_IP
+                          and then not Any_IP_Constraint_Matches
+                                         (Issuer.S_Permitted_Subtrees, IP_Span)
+                        then
+                           return False;
+                        end if;
+                     end;
+                  elsif ST = GN_DIR_NAME then
                      declare
                         CF, CL : N32;
                         C_OK   : Boolean;
                      begin
                         Name_Content (Cert_DER, SL_P, SL, CF, CL, C_OK);
-                        if C_OK then
-                           if Issuer.S_Excluded_Subtrees.Present
-                              and then Any_DirName_Constraint_Matches
-                                (Issuer.S_Excluded_Subtrees, CF, CL)
-                           then
-                              return False;
-                           end if;
-                           if Issuer.S_Permitted_Subtrees.Present
-                              and then Has_DirName_Constraints
-                                (Issuer.S_Permitted_Subtrees)
-                              and then not Any_DirName_Constraint_Matches
-                                (Issuer.S_Permitted_Subtrees, CF, CL)
-                           then
-                              return False;
-                           end if;
+                        if not C_OK then
+                           return False;
+                        end if;
+                        if Issuer.S_Excluded_Subtrees.Present
+                           and then Any_DirName_Constraint_Matches
+                             (Issuer.S_Excluded_Subtrees, CF, CL,
+                              Excluded => True)
+                        then
+                           return False;
+                        end if;
+                        if Has_Perm_Dir
+                           and then not Any_DirName_Constraint_Matches
+                             (Issuer.S_Permitted_Subtrees, CF, CL,
+                              Excluded => False)
+                        then
+                           return False;
                         end if;
                      end;
                   elsif ST = GN_RFC822_NAME then
@@ -2452,10 +2602,28 @@ is
                      if not IA5_Name_Allowed (Form_URI, SL_P, SL) then
                         return False;
                      end if;
+                  elsif ST in GN_OTHER_NAME | GN_X400_ADDRESS
+                            | GN_EDI_NAME | GN_REGISTERED_ID
+                  then
+                     --  Unsupported GeneralName form: fail closed if issuer
+                     --  constrains that form in either subtree list.
+                     if (Issuer.S_Excluded_Subtrees.Present
+                           and then Has_Tag_In_Subtrees
+                                      (Issuer.S_Excluded_Subtrees, ST))
+                       or else
+                        (Issuer.S_Permitted_Subtrees.Present
+                           and then Has_Tag_In_Subtrees
+                                      (Issuer.S_Permitted_Subtrees, ST))
+                     then
+                        return False;
+                     end if;
                   end if;
                   SP := SL_P + SL;
                end;
             end loop;
+            if SP /= S_End then
+               return False;
+            end if;
          end;
       end if;
       return True;
