@@ -56,6 +56,10 @@ basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,OCSPSigning
 noCheck = ignored
+[ ext_ocsp_checkable ]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,OCSPSigning
 # Sharded CRLs (RFC 5280 5.2.5 issuingDistributionPoint): leaves point
 # at shard 1 or shard 2; each shard CRL is scoped to its own URI.
 [ ext_leaf_shard1 ]
@@ -95,9 +99,12 @@ done
 q openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout staple.key -out staple.csr \
   -config ca.cnf -subj "/CN=staple.test"
 q openssl ca -batch -config ca.cnf -extensions ext_leaf_staple -in staple.csr -out staple.crt -notext
-# Delegated OCSP responder
+# Delegated OCSP responder (with id-pkix-ocsp-nocheck)
 q openssl req -newkey rsa:2048 -nodes -keyout ocsp.key -out ocsp.csr -config ca.cnf -subj "/CN=OCSP Responder"
 q openssl ca -batch -config ca.cnf -extensions ext_ocsp -in ocsp.csr -out ocsp.crt -notext
+# Delegated OCSP responder WITHOUT id-pkix-ocsp-nocheck (requires revocation check under Hard_Fail)
+q openssl req -newkey rsa:2048 -nodes -keyout ocsp_checkable.key -out ocsp_checkable.csr -config ca.cnf -subj "/CN=OCSP Responder Checkable"
+q openssl ca -batch -config ca.cnf -extensions ext_ocsp_checkable -in ocsp_checkable.csr -out ocsp_checkable.crt -notext
 # Revoke one leaf with a reason, then issue the CRL
 q openssl ca -batch -config ca.cnf -revoke revoked.crt -crl_reason keyCompromise
 q openssl ca -batch -config ca.cnf -gencrl -out crl.pem
@@ -129,6 +136,8 @@ for n in good revoked; do
   q openssl ocsp -index ca/index.txt -CA ca.crt -rsigner ocsp.crt -rkey ocsp.key \
     -reqin req_$n.der -respout ocsp_${n}_delegated.der -ndays 7
 done
+q openssl ocsp -index ca/index.txt -CA ca.crt -rsigner ocsp_checkable.crt -rkey ocsp_checkable.key \
+  -reqin req_good.der -respout ocsp_good_delegated_checkable.der -ndays 7
 # The must-staple leaf's own response (for the stapled must-staple case)
 q openssl ocsp -issuer ca.crt -cert staple.crt -no_nonce -reqout req_staple.der
 q openssl ocsp -index ca/index.txt -CA ca.crt -rsigner ca.crt -rkey ca.key \

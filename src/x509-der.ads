@@ -32,13 +32,14 @@ is
 
    function Can_Read
      (DER : Byte_Seq; Pos : N32; N : N32) return Boolean
-   is (Pos <= DER'Last and then N <= DER'Last - Pos + 1);
+   is (Pos >= DER'First and then Pos <= DER'Last
+       and then N <= DER'Last - Pos + 1);
 
    --  Build a verified non-empty Span within DER'Range without forcing
    --  modular bitvector wrap-around reasoning at every caller site.
    function Make_Span
      (DER : Byte_Seq; First, Len : N32) return Span
-   with Pre  => DER'First = 0 and DER'Last < N32'Last
+   with Pre  => DER'Last < N32'Last
                 and Len >= 1 and Can_Read (DER, First, Len),
         Post => Span_In_Range (Make_Span'Result, DER'Last)
                 and Make_Span'Result.Present
@@ -62,7 +63,7 @@ is
            ((DER (Start) = 16#00# and then DER (Start + 1) < 16#80#)
             or else
             (DER (Start) = 16#FF# and then DER (Start + 1) >= 16#80#))))
-   with Pre => DER'First = 0 and DER'Last < N32'Last;
+   with Pre => DER'Last < N32'Last;
 
    --  X.690 8.6 / 11.2: valid BIT STRING content (unused-bits byte + data).
    function Is_Valid_DER_BitString_Content
@@ -76,13 +77,13 @@ is
          else (DER (Start) = 0
                or else (DER (Start + Len - 1)
                         and (Shift_Left (1, Natural (DER (Start))) - 1)) = 0)))
-   with Pre => DER'First = 0 and DER'Last < N32'Last;
+   with Pre => DER'Last < N32'Last;
 
    --  X.690 8.19: canonical base-128 VLQ OID content (non-empty, no
    --  leading 0x80 subidentifier padding, final byte has MSB clear).
    function Is_Canonical_DER_OID
      (DER : Byte_Seq; Start, Len : N32) return Boolean
-   with Pre  => DER'First = 0 and DER'Last < N32'Last,
+   with Pre  => DER'Last < N32'Last,
         Post => (if Is_Canonical_DER_OID'Result then
                    Len >= 1 and then Can_Read (DER, Start, Len)
                    and then DER (Start + Len - 1) < 16#80#);
@@ -96,7 +97,7 @@ is
       Pos : in out N32;
       Len :    out N32;
       OK  : in out Boolean)
-   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+   with Pre  => OK and Pos in DER'Range
                 and DER'Last < N32'Last,
         Post => (if OK then
                    Pos > Pos'Old
@@ -112,15 +113,7 @@ is
       Pos : in out N32;
       Len :    out N32;
       OK  : in out Boolean)
-   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
-                and DER'Last < N32'Last,
-        Post => (if OK then Pos > Pos'Old and then Pos <= DER'Last + 1);
-
-   procedure Enter_Sequence
-     (DER : in     Byte_Seq;
-      Pos : in out N32;
-      OK  : in out Boolean)
-   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+   with Pre  => OK and Pos in DER'Range
                 and DER'Last < N32'Last,
         Post => (if OK then Pos > Pos'Old and then Pos <= DER'Last + 1);
 
@@ -131,7 +124,7 @@ is
       Len      :    out N32;
       Found    :    out Boolean;
       OK       : in out Boolean)
-   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+   with Pre  => OK and Pos in DER'Range
                 and DER'Last < N32'Last,
         Post => (if OK and Found then Pos > Pos'Old and then Pos <= DER'Last + 1
                  elsif not Found then Pos = Pos'Old);
@@ -151,7 +144,7 @@ is
      (DER : in     Byte_Seq;
       Pos : in out N32;
       OK  : in out Boolean)
-   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+   with Pre  => OK and Pos in DER'Range
                 and DER'Last < N32'Last,
         Post => (if OK then Pos > Pos'Old and then Pos <= DER'Last + 1);
 
@@ -165,7 +158,7 @@ is
       Len    : in     N32;
       Buf    :    out Byte_Seq;
       Copied :    out N32)
-   with Pre => DER'First = 0 and Buf'First = 0 and Buf'Last < N32'Last;
+   with Pre => DER'Last < N32'Last and Buf'First = 0 and Buf'Last < N32'Last;
 
    ----------------------------------------------------------------------------
    --  OID constants
@@ -174,8 +167,9 @@ is
    --  Public key algorithms
    OID_RSA     : constant Byte_Seq (0 .. 8) :=
      (16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#01#);
-   OID_EC      : constant Byte_Seq (0 .. 5) :=
-     (16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#02#);
+   --  RFC 5480: id-ecPublicKey = 1.2.840.10045.2.1 (exact 7-byte OID)
+   OID_EC      : constant Byte_Seq (0 .. 6) :=
+     (16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#02#, 16#01#);
    OID_P256    : constant Byte_Seq (0 .. 7) :=
      (16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#03#, 16#01#, 16#07#);
    OID_P384    : constant Byte_Seq (0 .. 4) :=
@@ -289,7 +283,7 @@ is
       Start  : N32;
       Len    : N32;
       Target : Byte_Seq) return Boolean
-   with Pre => DER'First = 0 and Target'First = 0
+   with Pre => DER'Last < N32'Last and Target'First = 0
                and Target'Last < N32'Last;
 
    function OID_Prefix_Match
@@ -297,7 +291,7 @@ is
       Start  : N32;
       Len    : N32;
       Prefix : Byte_Seq) return Boolean
-   with Pre => DER'First = 0 and Prefix'First = 0
+   with Pre => DER'Last < N32'Last and Prefix'First = 0
                and Prefix'Last < N32'Last;
 
    procedure Parse_Algorithm_OID
@@ -305,8 +299,46 @@ is
       Pos  : in out N32;
       Algo :    out Algorithm_ID;
       OK   : in out Boolean)
-   with Pre => OK and DER'First = 0 and Pos <= DER'Last
+   with Pre => OK and Pos in DER'Range
                and DER'Last < N32'Last;
+
+   --  X509-H4: Strict domain-separated algorithm OID parsers.
+   --  Signature OIDs only (never matches public-key-only or curve OIDs).
+   procedure Parse_Sig_Algorithm_OID
+     (DER  : in     Byte_Seq;
+      Pos  : in out N32;
+      Algo :    out Algorithm_ID;
+      OK   : in out Boolean)
+   with Pre  => OK and Pos in DER'Range
+                and DER'Last < N32'Last,
+        Post => Algo = Algo_Unknown or else Is_Valid_Sig_Algorithm (Algo);
+
+   --  SPKI algorithm OID only (RSA, Ed25519, ML-DSA, or exact id-ecPublicKey).
+   --  Never accepts bare curve OIDs or signature OIDs.
+   procedure Parse_SPKI_Algorithm_OID
+     (DER          : in     Byte_Seq;
+      Pos          : in out N32;
+      Algo         :    out Algorithm_ID;
+      Is_EC_PubKey :    out Boolean;
+      OK           : in out Boolean)
+   with Pre  => OK and Pos in DER'Range
+                and DER'Last < N32'Last,
+        Post => (if Is_EC_PubKey then
+                   Algo = Algo_Unknown
+                 else
+                   (Algo = Algo_Unknown
+                    or else (Is_Valid_PK_Algorithm (Algo)
+                             and then Algo not in Algo_EC_P256 | Algo_EC_P384)));
+
+   --  Named curve parameter OID following exact id-ecPublicKey.
+   procedure Parse_EC_Curve_OID
+     (DER   : in     Byte_Seq;
+      Pos   : in out N32;
+      Curve :    out Algorithm_ID;
+      OK    : in out Boolean)
+   with Pre  => OK and Pos in DER'Range
+                and DER'Last < N32'Last,
+        Post => Curve in Algo_Unknown | Algo_EC_P256 | Algo_EC_P384;
 
    --  Parse and validate RSASSA-PSS-params (RFC 4055 3.1 / RFC 5756 / RFC 8446)
    --  following OID_RSA_PSS inside an AlgorithmIdentifier. Requires matching
@@ -318,10 +350,12 @@ is
       Alg_End      : in     N32;
       Algo         :    out Algorithm_ID;
       Valid_Params :    out Boolean)
-   with Pre => DER'First = 0
-               and then DER'Last < N32'Last
-               and then Alg_End <= DER'Last + 1
-               and then Pos <= Alg_End;
+   with Pre  => DER'Last < N32'Last
+                and then DER'Length > 0
+                and then Pos >= DER'First
+                and then Alg_End <= DER'Last + 1
+                and then Pos <= Alg_End,
+        Post => Algo = Algo_Unknown or else Is_Valid_Sig_Algorithm (Algo);
 
    ----------------------------------------------------------------------------
    --  GeneralName tags (context-specific, RFC 5280 §4.2.1.6)
@@ -378,7 +412,7 @@ is
      (DER : Byte_Seq;
       A   : Span;
       B   : Span) return Boolean
-   with Pre => DER'First = 0 and DER'Last < N32'Last;
+   with Pre => DER'Last < N32'Last;
 
    ----------------------------------------------------------------------------
    --  Subtree walking
@@ -393,6 +427,6 @@ is
      (DER      : Byte_Seq;
       Subtrees : Span;
       Tag      : Byte) return Boolean
-   with Pre => DER'First = 0 and DER'Last < N32'Last;
+   with Pre => DER'Last < N32'Last;
 
 end X509.DER;

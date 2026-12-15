@@ -99,11 +99,17 @@ is
    --  verifiers want: a CRL or OCSP response with an unparseable time is
    --  unusable.
 
-   procedure Parse_Time_TLV
-     (DER  : in     Byte_Seq;
-      Pos  : in out N32;
-      T    :    out Date_Time;
-      OK   : in out Boolean)
+   procedure Parse_Time_TLV_Internal
+     (DER              : in     Byte_Seq;
+      Pos              : in out N32;
+      T                :    out Date_Time;
+      Require_GenTime  : in     Boolean;
+      Allow_Pre_2050_G : in     Boolean;
+      OK               : in out Boolean)
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
+                 and Is_Valid_Date_Time (T))
    is
       Tag     : constant Byte := DER (Pos);
       Old_Pos : constant N32  := Pos with Ghost;
@@ -111,8 +117,14 @@ is
       Start   : N32;
    begin
       T := (others => 0);
-      if Tag /= TAG_UTCTIME and then Tag /= TAG_GENTIME then
-         OK := False; return;
+      if Require_GenTime then
+         if Tag /= TAG_GENTIME then
+            OK := False; return;
+         end if;
+      else
+         if Tag /= TAG_UTCTIME and then Tag /= TAG_GENTIME then
+            OK := False; return;
+         end if;
       end if;
       Pos := Pos + 1;
       if Pos > DER'Last then OK := False; return; end if;
@@ -135,9 +147,28 @@ is
       if not OK then return; end if;
       --  Parse_Time_Value reports a bad calendar field by leaving T zeroed
       if not Is_Valid_Date_Time (T) then OK := False; return; end if;
+      --  RFC 5280 §4.1.2.5 / §5.1.2.4: CRL Time CHOICE MUST use UTCTime
+      --  through 2049 and GeneralizedTime from 2050 onward.
+      if not Allow_Pre_2050_G
+        and then Tag = TAG_GENTIME
+        and then T.Year < 2050
+      then
+         OK := False; return;
+      end if;
       pragma Assert (Pos = Start + Len);
       pragma Assert (Pos > Start);
       pragma Assert (Pos > Old_Pos);
+   end Parse_Time_TLV_Internal;
+
+   procedure Parse_Time_TLV
+     (DER  : in     Byte_Seq;
+      Pos  : in out N32;
+      T    :    out Date_Time;
+      OK   : in out Boolean)
+   is
+   begin
+      Parse_Time_TLV_Internal
+        (DER, Pos, T, Require_GenTime => False, Allow_Pre_2050_G => False, OK => OK);
    end Parse_Time_TLV;
 
    procedure Parse_Generalized_Time_TLV
@@ -147,11 +178,8 @@ is
       OK   : in out Boolean)
    is
    begin
-      T := (others => 0);
-      if DER (Pos) /= TAG_GENTIME then
-         OK := False; return;
-      end if;
-      Parse_Time_TLV (DER, Pos, T, OK);
+      Parse_Time_TLV_Internal
+        (DER, Pos, T, Require_GenTime => True, Allow_Pre_2050_G => True, OK => OK);
    end Parse_Generalized_Time_TLV;
 
    ----------------------------------------------------------------------------
@@ -509,7 +537,11 @@ is
       Next_TLV (Cert_DER, PC, Cert_DPN.Last + 1, C_Tag, C_Start, C_Len, C_OK);
       PI := IDP_DPN.First;
       Next_TLV (CRL_DER, PI, IDP_DPN.Last + 1, I_Tag, I_Start, I_Len, I_OK);
-      if not C_OK or else not I_OK then
+      if not C_OK or else not I_OK
+        or else PC /= Cert_DPN.Last + 1
+        or else PI /= IDP_DPN.Last + 1
+        or else C_Len = 0 or else I_Len = 0
+      then
          return False;
       end if;
       if C_Tag not in TAG_DPN_FULL | TAG_DPN_RELATIVE
@@ -604,10 +636,10 @@ is
       if not CRL_DP_Ext.Present or else not IDP_DPN.Present then
          return False;
       end if;
-      --  SEQUENCE OF DistributionPoint
+      --  SEQUENCE OF DistributionPoint (exact consumption of extension span)
       P := CRL_DP_Ext.First;
       Next_TLV (Cert_DER, P, CRL_DP_Ext.Last + 1, Tag, L_Start, L_Len, OK);
-      if not OK or else Tag /= TAG_SEQUENCE then
+      if not OK or else Tag /= TAG_SEQUENCE or else P /= CRL_DP_Ext.Last + 1 then
          return False;
       end if;
       P := L_Start;
@@ -635,7 +667,11 @@ is
                   W_OK    : Boolean;
                begin
                   Next_TLV (Cert_DER, Q, D_Start + D_Len, W_Tag, W_Start, W_Len, W_OK);
+                  --  X509-R6-M1: require exact consumption (Q = D_Start + D_Len)
+                  --  so DistributionPoints carrying [1] reasons or [2] cRLIssuer
+                  --  never match an all-reasons direct CRL IDP.
                   if W_OK and then W_Len > 0
+                    and then Q = D_Start + D_Len
                     and then DPN_Matches
                                (Cert_DER,
                                 (First => W_Start, Last => W_Start + W_Len - 1, Present => True),
@@ -671,5 +707,82 @@ is
       Value := (B = 16#FF#);
       Pos := Pos + 3;
    end Parse_Boolean;
+
+   ----------------------------------------------------------------------------
+   --  Strict signature AlgorithmIdentifier (shared by CRL and OCSP)
+   ----------------------------------------------------------------------------
+
+   procedure Parse_Sig_Algorithm_ID
+     (DER     : in     Byte_Seq;
+      Pos     : in out N32;
+      Algo    :    out Algorithm_ID;
+      Raw_TLV :    out Span;
+      OK      : in out Boolean)
+   is
+      Alg_Start : constant N32 := Pos;
+      Alg_Len   : N32;
+      Alg_End   : N32;
+   begin
+      Algo := Algo_Unknown;
+      Raw_TLV := (0, 0, False);
+
+      Parse_Sequence_Hdr (DER, Pos, Alg_Len, OK);
+      if not OK then return; end if;
+      Alg_End := Pos + Alg_Len;
+      if Pos >= Alg_End then OK := False; return; end if;
+
+      Parse_Sig_Algorithm_OID (DER, Pos, Algo, OK);
+      if not OK or else Pos > Alg_End or else not Is_Valid_Sig_Algorithm (Algo) then
+         OK := False;
+         return;
+      end if;
+
+      case Algo is
+         when Algo_RSA_PKCS1_SHA1
+            | Algo_RSA_PKCS1_SHA256
+            | Algo_RSA_PKCS1_SHA384
+            | Algo_RSA_PKCS1_SHA512 =>
+            --  RFC 3279 §2.2.1 / RFC 4055 §5: RSA PKCS#1 parameters MUST be DER NULL
+            if Alg_End - Pos /= 2
+              or else Pos > DER'Last - 1
+              or else DER (Pos) /= TAG_NULL
+              or else DER (Pos + 1) /= 16#00#
+            then
+               OK := False;
+               return;
+            end if;
+            Pos := Alg_End;
+
+         when Algo_RSA_PSS =>
+            declare
+               PSS_OK : Boolean;
+            begin
+               Parse_RSA_PSS_Params (DER, Pos, Alg_End, Algo, PSS_OK);
+               if not PSS_OK or else not Is_Valid_Sig_Algorithm (Algo) then
+                  OK := False;
+                  return;
+               end if;
+               Pos := Alg_End;
+            end;
+
+         when Algo_ECDSA_P256_SHA256
+            | Algo_ECDSA_P384_SHA384
+            | Algo_Ed25519
+            | Algo_ML_DSA_44
+            | Algo_ML_DSA_65
+            | Algo_ML_DSA_87 =>
+            --  RFC 5758 §3.2 / RFC 8410 §3 / RFC 9881 §2: parameters MUST be absent
+            if Pos /= Alg_End then
+               OK := False;
+               return;
+            end if;
+
+         when others =>
+            OK := False;
+            return;
+      end case;
+
+      Raw_TLV := Make_Span (DER, Alg_Start, Alg_End - Alg_Start);
+   end Parse_Sig_Algorithm_ID;
 
 end X509.DER_Ext;

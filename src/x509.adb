@@ -7,10 +7,228 @@ package body X509 with
 is
 
    function Algorithms_Valid (Cert : Certificate) return Boolean is
-     (Cert.Sig_Algo /= Algo_Unknown
-      and then Cert.Sig_Algo_2 /= Algo_Unknown
+     (Is_Valid_Sig_Algorithm (Cert.Sig_Algo)
+      and then Is_Valid_Sig_Algorithm (Cert.Sig_Algo_2)
       and then Cert.Sig_Algo = Cert.Sig_Algo_2
-      and then Cert.PK_Algo /= Algo_Unknown);
+      and then Is_Valid_PK_Algorithm (Cert.PK_Algo));
+
+   function Is_Contiguous_Mask
+     (DER   : Byte_Seq;
+      First : N32;
+      Len   : N32) return Boolean
+   with Pre => DER'First = 0 and DER'Last < N32'Last
+               and Len in 4 | 16
+               and Can_Read (DER, First, Len)
+   is
+      Seen_Zero : Boolean := False;
+   begin
+      for I in 0 .. Len - 1 loop
+         declare
+            B : constant Byte := DER (First + I);
+         begin
+            for Bit in reverse 0 .. 7 loop
+               if (Shift_Right (B, Bit) and 1) = 0 then
+                  Seen_Zero := True;
+               elsif Seen_Zero then
+                  return False;
+               end if;
+            end loop;
+         end;
+      end loop;
+      return True;
+   end Is_Contiguous_Mask;
+
+   function Valid_General_Subtrees
+     (DER : Byte_Seq;
+      S   : Span) return Boolean
+   is
+      P      : N32;
+      GS_Len : N32;
+      GS_End : N32;
+      GN_Tag : Byte;
+      GN_Len : N32;
+      GN_End : N32;
+      OK     : Boolean;
+   begin
+      if not S.Present then
+         return True;
+      end if;
+
+      P := S.First;
+      while P <= S.Last loop
+         pragma Loop_Invariant (P >= S.First);
+         pragma Loop_Variant (Increases => P);
+
+         if DER (P) /= TAG_SEQUENCE then
+            return False;
+         end if;
+         OK := True;
+         Parse_Sequence (DER, P, GS_Len, OK);
+         if not OK
+           or else GS_Len = 0
+           or else P > S.Last
+           or else GS_Len > S.Last - P + 1
+         then
+            return False;
+         end if;
+         GS_End := P + GS_Len;
+
+         --  First element: base GeneralName (RFC 5280 §4.2.1.6 tags [0]..[8])
+         GN_Tag := DER (P);
+         if GN_Tag not in 16#A0# | 16#81# | 16#82# | 16#A3# | 16#A4#
+                        | 16#A5# | 16#86# | 16#87# | 16#88#
+         then
+            return False;
+         end if;
+         P := P + 1;
+         if P >= GS_End then
+            return False;
+         end if;
+         Parse_Length (DER, P, GN_Len, OK);
+         if not OK or else GN_Len > GS_End - P then
+            return False;
+         end if;
+         GN_End := P + GN_Len;
+
+         --  RFC 5280 §4.2.1.10 + X.690 §11.5: minimum (DEFAULT 0) must be
+         --  omitted in DER and maximum must be absent; nothing follows base.
+         if GN_End /= GS_End then
+            return False;
+         end if;
+
+         --  Type-specific content checks (canonical RFC 5280 §4.2.1.10 vetting)
+         case GN_Tag is
+            when 16#82# =>
+               --  dNSName: non-empty 7-bit non-NUL ASCII, no leading/trailing
+               --  '.', no '*', no empty labels ("..").
+               if GN_Len = 0
+                 or else P > DER'Last
+                 or else DER (P) = 16#2E#
+                 or else DER (GN_End - 1) = 16#2E#
+               then
+                  return False;
+               end if;
+               for I in P .. GN_End - 1 loop
+                  pragma Loop_Invariant (I >= P and I < GN_End);
+                  if DER (I) = 0 or else DER (I) > 127 or else DER (I) = 16#2A# then
+                     return False;
+                  end if;
+                  if DER (I) = 16#2E# and then I > P
+                    and then DER (I - 1) = 16#2E#
+                  then
+                     return False;
+                  end if;
+               end loop;
+            when 16#81# =>
+               --  rfc822Name: non-empty 7-bit non-NUL ASCII, not bare ".",
+               --  no trailing ".", no "..", at most one "@"; if "@" present
+               --  then non-empty local-part and non-empty domain not starting
+               --  with ".".
+               if GN_Len = 0
+                 or else (GN_Len = 1 and then DER (P) = 16#2E#)
+                 or else DER (GN_End - 1) = 16#2E#
+               then
+                  return False;
+               end if;
+               declare
+                  At_Count : N32 := 0;
+                  At_Pos   : N32 := P;
+               begin
+                  for I in P .. GN_End - 1 loop
+                     pragma Loop_Invariant (I >= P and I < GN_End);
+                     pragma Loop_Invariant (At_Pos >= P and At_Pos < GN_End);
+                     pragma Loop_Invariant (At_Count <= I - P);
+                     if DER (I) = 0 or else DER (I) > 127 then
+                        return False;
+                     end if;
+                     if DER (I) = 16#2E# and then I > P
+                       and then DER (I - 1) = 16#2E#
+                     then
+                        return False;
+                     end if;
+                     if DER (I) = 16#40# then
+                        At_Count := At_Count + 1;
+                        At_Pos := I;
+                     end if;
+                  end loop;
+                  if At_Count > 1 then
+                     return False;
+                  end if;
+                  if At_Count = 1 then
+                     if At_Pos = P or else At_Pos = GN_End - 1
+                       or else DER (At_Pos + 1) = 16#2E#
+                     then
+                        return False;
+                     end if;
+                  end if;
+               end;
+            when 16#86# =>
+               --  URI constraint (RFC 5280 §4.2.1.10): MUST be a host or
+               --  ".domain" DNS name only (no scheme/path/slash/backslash/colon,
+               --  not bare ".", no trailing ".", no "..").
+               if GN_Len = 0
+                 or else (GN_Len = 1 and then DER (P) = 16#2E#)
+                 or else DER (GN_End - 1) = 16#2E#
+               then
+                  return False;
+               end if;
+               for I in P .. GN_End - 1 loop
+                  pragma Loop_Invariant (I >= P and I < GN_End);
+                  declare
+                     Ch : constant Byte := DER (I);
+                  begin
+                     if not (Ch in 16#41# .. 16#5A# | 16#61# .. 16#7A#
+                                 | 16#30# .. 16#39# | 16#2D# | 16#2E#)
+                     then
+                        return False;
+                     end if;
+                     if Ch = 16#2E# and then I > P
+                       and then DER (I - 1) = 16#2E#
+                     then
+                        return False;
+                     end if;
+                  end;
+               end loop;
+            when 16#87# =>
+               --  iPAddress: 8 bytes (IPv4+mask) or 32 bytes (IPv6+mask)
+               --  with contiguous leading-1s mask.
+               if GN_Len /= 8 and then GN_Len /= 32 then
+                  return False;
+               end if;
+               if not Is_Contiguous_Mask (DER, P + GN_Len / 2, GN_Len / 2) then
+                  return False;
+               end if;
+            when 16#A4# =>
+               --  directoryName [4] EXPLICIT Name (SEQUENCE)
+               if GN_Len < 2 or else P > DER'Last or else DER (P) /= TAG_SEQUENCE then
+                  return False;
+               end if;
+               declare
+                  Dir_P   : N32 := P;
+                  Dir_Len : N32;
+                  Dir_OK  : Boolean := True;
+               begin
+                  Parse_Sequence (DER, Dir_P, Dir_Len, Dir_OK);
+                  if not Dir_OK or else Dir_Len > GN_End - Dir_P
+                    or else Dir_P + Dir_Len /= GN_End
+                  then
+                     return False;
+                  end if;
+               end;
+            when 16#88# =>
+               --  registeredID: canonical DER OID
+               if GN_Len = 0 or else not Is_Canonical_DER_OID (DER, P, GN_Len) then
+                  return False;
+               end if;
+            when others =>
+               null;
+         end case;
+
+         P := GS_End;
+      end loop;
+
+      return True;
+   end Valid_General_Subtrees;
 
    procedure Parse
      (DER  : in     Byte_Seq;
@@ -48,14 +266,12 @@ is
    function IP_SAN (Cert : Certificate; Index : Positive) return Span is
      (Cert.IP_SANs (Index));
 
-   function PK_Algorithm  (Cert : Certificate) return Algorithm_ID is (Cert.PK_Algo);
-   --  PK_Length completed in x509.ads private section
+   --  PK_Algorithm / PK_Length completed in x509.ads private section
    function PK_Data        (Cert : Certificate) return Byte_Seq is
      (Cert.PK_Buf (0 .. Cert.PK_Buf_Len - 1));
    function RSA_Exponent   (Cert : Certificate) return Unsigned_32 is (Cert.PK_RSA_Exp);
 
-   function Sig_Algorithm  (Cert : Certificate) return Algorithm_ID is (Cert.Sig_Algo);
-   --  Sig_Length completed in x509.ads private section
+   --  Sig_Algorithm / Sig_Length completed in x509.ads private section
    function Sig_Data        (Cert : Certificate) return Byte_Seq is
      (Cert.Sig_Buf (0 .. Cert.Sig_Buf_Len - 1));
 
@@ -131,17 +347,11 @@ is
       DER  : Byte_Seq) return Boolean
    is (Names.CN_In_SAN (Cert, DER));
 
-   function Has_Unknown_Critical_Extension (Cert : Certificate) return Boolean is
-     (Cert.Ext_Unknown_Critical);
-
    function Has_Duplicate_Extension (Cert : Certificate) return Boolean is
      (Cert.Ext_Duplicate);
 
    function Has_Extensions (Cert : Certificate) return Boolean is
      (Cert.Has_Extensions);
-
-   function Sig_Algorithm_2 (Cert : Certificate) return Algorithm_ID is
-     (Cert.Sig_Algo_2);
 
    function Is_Key_Usage_Critical (Cert : Certificate) return Boolean is
      (Cert.Ext_Key_Usage_Crit);
@@ -178,9 +388,6 @@ is
    function Has_SAN_Subject_Error (Cert : Certificate) return Boolean is
      (Cert.SAN_Noncrit_Empty_Subj);
 
-   function Has_Bad_Ext_Content (Cert : Certificate) return Boolean is
-     (Cert.Bad_Ext_Content);
-
    function Has_Bad_PubKey (Cert : Certificate) return Boolean is
      (Cert.Bad_PubKey);
 
@@ -198,9 +405,6 @@ is
 
    function Has_Bad_Inhibit_Value (Cert : Certificate) return Boolean is
      (Cert.Bad_Inhibit_Value);
-
-   function Has_Bad_DER (Cert : Certificate) return Boolean is
-     (Cert.Bad_DER);
 
    function Has_Bad_Cert_Policy (Cert : Certificate) return Boolean is
      (Cert.Bad_Cert_Policy);
@@ -237,7 +441,7 @@ is
       end if;
 
       --  Must not have unrecognized critical extensions
-      if Cert.Ext_Unknown_Critical then
+      if Cert.Ext_Unknown_Critical or else Cert.Unhandled_Crit_Policy then
          return False;
       end if;
 
@@ -247,12 +451,12 @@ is
       end if;
 
       --  Must have a known signature algorithm
-      if Cert.Sig_Algo = Algo_Unknown then
+      if not Is_Valid_Sig_Algorithm (Cert.Sig_Algo) then
          return False;
       end if;
 
       --  Must have a known public key algorithm
-      if Cert.PK_Algo = Algo_Unknown then
+      if not Is_Valid_PK_Algorithm (Cert.PK_Algo) then
          return False;
       end if;
 
@@ -286,8 +490,8 @@ is
       --  Signature algorithm (RFC 5280 Section 4.1.1.2)
       --  Both inner and outer must be recognized, and must match.
       --  Unknown algorithms can't be verified — reject.
-      if Cert.Sig_Algo = Algo_Unknown
-         or else Cert.Sig_Algo_2 = Algo_Unknown
+      if not Is_Valid_Sig_Algorithm (Cert.Sig_Algo)
+         or else not Is_Valid_Sig_Algorithm (Cert.Sig_Algo_2)
          or else Cert.Sig_Algo /= Cert.Sig_Algo_2
       then
          return False;
@@ -511,6 +715,47 @@ is
    function Is_EKU_Critical (Cert : Certificate) return Boolean is
      (Cert.EKU_Is_Critical);
 
+
+   function Name_Constraints_Vetted
+     (DER  : Byte_Seq;
+      Cert : Certificate) return Boolean
+   is ((if not Cert.Has_Name_Constraints then
+          not Cert.S_Permitted_Subtrees.Present
+          and then not Cert.S_Excluded_Subtrees.Present)
+       and then
+       (if Cert.Has_Name_Constraints
+           and then not Cert.Bad_Ext_Content
+           and then not Cert.Bad_DER
+        then (Cert.S_Permitted_Subtrees.Present
+              or else Cert.S_Excluded_Subtrees.Present)
+             and then NC_Subtrees_Valid (DER, Cert)));
+
+   pragma Assertion_Policy (Ghost => Check);
+
+   procedure Lemma_Name_Constraints_Vetted
+     (DER  : Byte_Seq;
+      Cert : Certificate)
+   is
+      pragma Unreferenced (DER, Cert);
+   begin
+      null;
+   end Lemma_Name_Constraints_Vetted;
+
+   function Name_Constraints_Vetted_In
+     (Buf  : Byte_Seq;
+      Len  : N32;
+      Cert : Certificate) return Boolean
+   is (Name_Constraints_Vetted (Buf (0 .. Len - 1), Cert));
+
+   procedure Lemma_Name_Constraints_Vetted_In
+     (Buf  : Byte_Seq;
+      Len  : N32;
+      Cert : Certificate)
+   is
+      pragma Unreferenced (Buf, Len, Cert);
+   begin
+      null;
+   end Lemma_Name_Constraints_Vetted_In;
 
    function Satisfies_Name_Constraints
      (Cert           : Certificate;

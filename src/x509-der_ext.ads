@@ -84,7 +84,7 @@ is
       Pos : in out N32;
       Len :    out N32;
       OK  : in out Boolean)
-   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+   with Pre  => OK and Pos in DER'Range
                 and DER'Last < N32'Last,
         Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
                  and Can_Read (DER, Pos, Len)
@@ -156,5 +156,29 @@ is
                    and Pos <= DER'Last + 1
                    and Is_Canonical_DER_Boolean (DER (Pos'Old + 2))
                    and Value = (DER (Pos'Old + 2) = 16#FF#));
+
+   --  Strict RFC 5280 / RFC 6960 signature AlgorithmIdentifier parser shared
+   --  by CRL and OCSP parsers:
+   --    * rejects Algo_Unknown and public-key OIDs
+   --    * RSA PKCS#1 (SHA-1/256/384/512): requires exact DER NULL (05 00)
+   --    * RSA-PSS: validates RSASSA-PSS-params consuming exact SEQUENCE
+   --    * ECDSA, Ed25519, ML-DSA: requires absent parameters
+   --    * rejects trailing bytes inside AlgorithmIdentifier
+   --  Returns Raw_TLV covering the full AlgorithmIdentifier TLV bytes.
+   procedure Parse_Sig_Algorithm_ID
+     (DER     : in     Byte_Seq;
+      Pos     : in out N32;
+      Algo    :    out Algorithm_ID;
+      Raw_TLV :    out Span;
+      OK      : in out Boolean)
+   with Pre  => OK and DER'First = 0 and Pos <= DER'Last
+                and DER'Last < N32'Last,
+        Post => (if OK then
+                   Pos > Pos'Old
+                   and then Pos <= DER'Last + 1
+                   and then Algo /= Algo_Unknown
+                   and then Is_Valid_Sig_Algorithm (Algo)
+                   and then Raw_TLV.Present
+                   and then Span_In_Range (Raw_TLV, DER'Last));
 
 end X509.DER_Ext;

@@ -16,3 +16,9 @@ tests/smoke/run_mldsa.sh
 
 echo "== extended key usage tests =="
 tests/eku/run.sh
+
+echo "== name constraints tests =="
+tests/nc/run.sh
+
+echo "== revocation tests =="
+tests/revocation/run.sh

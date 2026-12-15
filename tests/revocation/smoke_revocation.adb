@@ -9,6 +9,7 @@ with Ada.Text_IO;
 with Interfaces;
 with X509;
 with X509.CRL;
+with X509.DER_Ext;
 with X509.OCSP;
 
 procedure Smoke_Revocation is
@@ -400,6 +401,371 @@ procedure Smoke_Revocation is
          Check (OK_One, "crl: synthetic v2 CRL with single cRLNumber parses");
          X509.CRL.Parse (Make_CRL (True), V_Dup, OK_Dup);
          Check (not OK_Dup, "crl: duplicate extension OID rejected (RFC 5280 5.2)");
+
+         --  Item 5 Red Tests: strict CRL v1 entry extensions, AlgId params/raw match, IDP tags
+         declare
+            function TLV_S (Tag : X509.Byte; B : X509.Byte_Seq) return X509.Byte_Seq is
+            begin
+               return (0 => Tag, 1 => X509.Byte (B'Length)) & B;
+            end TLV_S;
+
+            --  AlgorithmIdentifier variants
+            Alg_SHA384 : constant X509.Byte_Seq :=
+              (16#30#, 16#0D#,
+               16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0C#,
+               16#05#, 16#00#);
+            Alg_Trailing : constant X509.Byte_Seq :=
+              (16#30#, 16#0F#,
+               16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0B#,
+               16#05#, 16#00#, 16#05#, 16#00#);
+            Alg_No_Null : constant X509.Byte_Seq :=
+              (16#30#, 16#0B#,
+               16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0B#);
+            --  Revoked entry WITH crlEntryExtensions (reasonCode = keyCompromise(1))
+            Reason_Ext : constant X509.Byte_Seq :=
+              (16#30#, 16#0A#,
+               16#06#, 16#03#, 16#55#, 16#1D#, 16#15#,
+               16#04#, 16#03#, 16#0A#, 16#01#, 16#01#);
+            Rev_Entry_With_Ext : constant X509.Byte_Seq :=
+              TLV_S (16#30#, (16#02#, 16#01#, 16#05#) & T1 & TLV_S (16#30#, Reason_Ext));
+            Rev_List_With_Ext : constant X509.Byte_Seq :=
+              TLV_S (16#30#, Rev_Entry_With_Ext);
+
+            --  1) v1 CRL (no version field) carrying crlEntryExtensions
+            TBS_V1_Ext : constant X509.Byte_Seq :=
+              TLV_S (16#30#, Alg & Iss & T1 & T2 & Rev_List_With_Ext);
+            CRL_V1_Ext : constant X509.Byte_Seq :=
+              TLV_S (16#30#, TBS_V1_Ext & Alg & Sig);
+
+            --  2) v2 CRL with mismatched inner (SHA256) vs outer (SHA384) AlgId
+            TBS_V2_Base : constant X509.Byte_Seq :=
+              TLV_S (16#30#, (16#02#, 16#01#, 16#01#) & Alg & Iss & T1 & T2
+                     & TLV_S (16#A0#, TLV_S (16#30#, Ext)));
+            CRL_Alg_Mismatch : constant X509.Byte_Seq :=
+              TLV_S (16#30#, TBS_V2_Base & Alg_SHA384 & Sig);
+
+            --  3) v2 CRL with trailing bytes in both inner & outer AlgId
+            TBS_Alg_Trail : constant X509.Byte_Seq :=
+              TLV_S (16#30#, (16#02#, 16#01#, 16#01#) & Alg_Trailing & Iss & T1 & T2
+                     & TLV_S (16#A0#, TLV_S (16#30#, Ext)));
+            CRL_Alg_Trail : constant X509.Byte_Seq :=
+              TLV_S (16#30#, TBS_Alg_Trail & Alg_Trailing & Sig);
+
+            --  4) v2 CRL with missing NULL parameter on sha256WithRSAEncryption
+            TBS_Alg_NoNull : constant X509.Byte_Seq :=
+              TLV_S (16#30#, (16#02#, 16#01#, 16#01#) & Alg_No_Null & Iss & T1 & T2
+                     & TLV_S (16#A0#, TLV_S (16#30#, Ext)));
+            CRL_Alg_NoNull : constant X509.Byte_Seq :=
+              TLV_S (16#30#, TBS_Alg_NoNull & Alg_No_Null & Sig);
+
+            --  5) v2 CRL with duplicate [1] onlyContainsUserCerts in IDP
+            IDP_Dup_Val : constant X509.Byte_Seq :=
+              (16#30#, 16#06#, 16#81#, 16#01#, 16#FF#, 16#81#, 16#01#, 16#FF#);
+            IDP_Dup_Ext : constant X509.Byte_Seq :=
+              TLV_S (16#30#, (16#06#, 16#03#, 16#55#, 16#1D#, 16#1C#)
+                     & TLV_S (16#04#, IDP_Dup_Val));
+            TBS_IDP_Dup : constant X509.Byte_Seq :=
+              TLV_S (16#30#, (16#02#, 16#01#, 16#01#) & Alg & Iss & T1 & T2
+                     & TLV_S (16#A0#, TLV_S (16#30#, Ext & IDP_Dup_Ext)));
+            CRL_IDP_Dup : constant X509.Byte_Seq :=
+              TLV_S (16#30#, TBS_IDP_Dup & Alg & Sig);
+
+            VT : X509.CRL.CRL_View;
+            OT : Boolean;
+         begin
+            X509.CRL.Parse (CRL_V1_Ext, VT, OT);
+            Check (not OT, "Item5: v1 CRL with crlEntryExtensions rejected (RFC 5280 5.1.2.6)");
+            X509.CRL.Parse (CRL_Alg_Mismatch, VT, OT);
+            Check (not OT, "Item5: CRL with mismatched inner/outer AlgorithmIdentifier rejected");
+            X509.CRL.Parse (CRL_Alg_Trail, VT, OT);
+            Check (not OT, "Item5: CRL with trailing bytes in AlgorithmIdentifier rejected");
+            X509.CRL.Parse (CRL_Alg_NoNull, VT, OT);
+            Check (not OT, "Item5: CRL with missing NULL param on RSA AlgorithmIdentifier rejected");
+            X509.CRL.Parse (CRL_IDP_Dup, VT, OT);
+            Check (not OT, "Item5: CRL with duplicate IDP tags rejected");
+         end;
+      end;
+
+      --  X509-H3: OCSP BasicOCSPResponse with > Max_Single_Responses (8)
+      --  SingleResponses must fail closed rather than silently dropping
+      --  entry #9 (e.g. a Status_Revoked entry shadowing an earlier Good).
+      declare
+         function DER_Len_Bytes (L : X509.N32) return X509.Byte_Seq is
+         begin
+            if L < 128 then
+               return (0 => X509.Byte (L));
+            elsif L < 256 then
+               return (16#81#, X509.Byte (L));
+            else
+               return (16#82#, X509.Byte (L / 256), X509.Byte (L mod 256));
+            end if;
+         end DER_Len_Bytes;
+
+         function TLV (Tag : X509.Byte; Body_Bytes : X509.Byte_Seq) return X509.Byte_Seq is
+            LB : constant X509.Byte_Seq := DER_Len_Bytes (Body_Bytes'Length);
+         begin
+            return (0 => Tag) & LB & Body_Bytes;
+         end TLV;
+
+         --  CertID (SHA-1): AlgId + 20B nameHash + 20B keyHash + serial 0x1000
+         SHA1_Alg : constant X509.Byte_Seq :=
+           (16#30#, 16#09#,
+            16#06#, 16#05#, 16#2B#, 16#0E#, 16#03#, 16#02#, 16#1A#,
+            16#05#, 16#00#);
+         Hash20 : constant X509.Byte_Seq (0 .. 19) := (others => 16#AA#);
+         CertID : constant X509.Byte_Seq :=
+           TLV (16#30#,
+                SHA1_Alg
+                & TLV (16#04#, Hash20)
+                & TLV (16#04#, Hash20)
+                & (16#02#, 16#02#, 16#10#, 16#00#));
+         --  GeneralizedTime "20260909000000Z" (15 bytes)
+         GenTime : constant X509.Byte_Seq :=
+           (16#18#, 16#0F#,
+            16#32#, 16#30#, 16#32#, 16#36#, 16#30#, 16#39#, 16#30#, 16#39#,
+            16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#5A#);
+         --  SingleResponse: Good ([0] IMPLICIT NULL = 80 00)
+         SR_Good : constant X509.Byte_Seq :=
+           TLV (16#30#, CertID & (16#80#, 16#00#) & GenTime);
+         --  SingleResponse: Revoked ([1] IMPLICIT RevokedInfo { GenTime })
+         SR_Revoked : constant X509.Byte_Seq :=
+           TLV (16#30#, CertID & TLV (16#A1#, GenTime) & GenTime);
+         --  ResponderID byKey [2] EXPLICIT OCTET STRING (20B)
+         Resp_ID : constant X509.Byte_Seq := TLV (16#A2#, TLV (16#04#, Hash20));
+         --  OID id-pkix-ocsp-basic (1.3.6.1.5.5.7.48.1.1)
+         OID_Basic : constant X509.Byte_Seq :=
+           (16#06#, 16#09#, 16#2B#, 16#06#, 16#01#, 16#05#, 16#05#, 16#07#, 16#30#, 16#01#, 16#01#);
+         Sig_Alg : constant X509.Byte_Seq :=
+           (16#30#, 16#0D#,
+            16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0B#,
+            16#05#, 16#00#);
+         Sig_Bits : constant X509.Byte_Seq :=
+           (16#03#, 16#05#, 16#00#, 16#01#, 16#02#, 16#03#, 16#04#);
+
+         function Make_Multi_OCSP (Count : Positive) return X509.Byte_Seq is
+            --  (Count - 1) Good entries followed by 1 Revoked entry
+            Total_SR_Len : constant X509.N32 :=
+              X509.N32 (Count - 1) * SR_Good'Length + SR_Revoked'Length;
+            SRs : X509.Byte_Seq (0 .. Total_SR_Len - 1) := (others => 0);
+            P   : X509.N32 := 0;
+         begin
+            for I in 1 .. Count - 1 loop
+               for K in SR_Good'Range loop
+                  SRs (P) := SR_Good (K);
+                  P := P + 1;
+               end loop;
+            end loop;
+            for K in SR_Revoked'Range loop
+               SRs (P) := SR_Revoked (K);
+               P := P + 1;
+            end loop;
+            declare
+               TBS_Data : constant X509.Byte_Seq :=
+                 TLV (16#30#, Resp_ID & GenTime & TLV (16#30#, SRs));
+               Basic : constant X509.Byte_Seq :=
+                 TLV (16#30#, TBS_Data & Sig_Alg & Sig_Bits);
+               Resp_Bytes : constant X509.Byte_Seq :=
+                 TLV (16#A0#, TLV (16#30#, OID_Basic & TLV (16#04#, Basic)));
+            begin
+               return TLV (16#30#, (16#0A#, 16#01#, 16#00#) & Resp_Bytes);
+            end;
+         end Make_Multi_OCSP;
+
+         DER8 : constant X509.Byte_Seq := Make_Multi_OCSP (8);
+         DER9 : constant X509.Byte_Seq := Make_Multi_OCSP (9);
+         V8, V9 : X509.OCSP.OCSP_View;
+         OK8, OK9 : Boolean;
+      begin
+         X509.OCSP.Parse (DER8, V8, OK8);
+         Check (OK8 and then X509.OCSP.Response_Count (V8) = 8
+                    and then X509.OCSP.Total_Response_Count (V8) = 8
+                    and then X509.OCSP.Get_Response (V8, 8).Status = X509.OCSP.Status_Revoked,
+                "ocsp: 8 SingleResponses (at cap) parses with entry #8 Revoked");
+         X509.OCSP.Parse (DER9, V9, OK9);
+         Check (not OK9,
+                "ocsp (X509-H3): 9 SingleResponses (> Max_Single_Responses) fails closed");
+
+         --  Item 6 Red Tests: strict OCSP status, CertID hashAlgorithm, BasicOCSPResponse sigAlgorithm
+         declare
+            --  1) Unused OCSPResponseStatus = 4 (RFC 6960 §4.2.1)
+            Status_4 : constant X509.Byte_Seq (0 .. 4) :=
+              (16#30#, 16#03#, 16#0A#, 16#01#, 16#04#);
+            --  2) Out-of-range OCSPResponseStatus = 7
+            Status_7 : constant X509.Byte_Seq (0 .. 4) :=
+              (16#30#, 16#03#, 16#0A#, 16#01#, 16#07#);
+
+            function Make_Custom_OCSP
+              (Hash_Alg_TLV : X509.Byte_Seq;
+               Sig_Alg_TLV  : X509.Byte_Seq) return X509.Byte_Seq
+            is
+               CID : constant X509.Byte_Seq :=
+                 TLV (16#30#,
+                      Hash_Alg_TLV
+                      & TLV (16#04#, Hash20)
+                      & TLV (16#04#, Hash20)
+                      & (16#02#, 16#02#, 16#10#, 16#00#));
+               SR : constant X509.Byte_Seq :=
+                 TLV (16#30#, CID & (16#80#, 16#00#) & GenTime);
+               TBS_D : constant X509.Byte_Seq :=
+                 TLV (16#30#, Resp_ID & GenTime & TLV (16#30#, SR));
+               Basic : constant X509.Byte_Seq :=
+                 TLV (16#30#, TBS_D & Sig_Alg_TLV & Sig_Bits);
+               RB : constant X509.Byte_Seq :=
+                 TLV (16#A0#, TLV (16#30#, OID_Basic & TLV (16#04#, Basic)));
+            begin
+               return TLV (16#30#, (16#0A#, 16#01#, 16#00#) & RB);
+            end Make_Custom_OCSP;
+
+            --  Unknown hash OID 1.2.3.4 (2A 03 04) + NULL
+            Unknown_Hash_Alg : constant X509.Byte_Seq :=
+              (16#30#, 16#07#, 16#06#, 16#03#, 16#2A#, 16#03#, 16#04#, 16#05#, 16#00#);
+            --  RSA SHA-256 missing required NULL parameter
+            RSA_No_Null : constant X509.Byte_Seq :=
+              (16#30#, 16#0B#,
+               16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0B#);
+            --  RSA SHA-256 with trailing bytes
+            RSA_Trailing : constant X509.Byte_Seq :=
+              (16#30#, 16#0F#,
+               16#06#, 16#09#, 16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#01#, 16#0B#,
+               16#05#, 16#00#, 16#05#, 16#00#);
+
+            VT : X509.OCSP.OCSP_View;
+            OT : Boolean;
+         begin
+            X509.OCSP.Parse (Status_4, VT, OT);
+            Check (not OT, "Item6: OCSP responseStatus=4 (unused) rejected");
+            X509.OCSP.Parse (Status_7, VT, OT);
+            Check (not OT, "Item6: OCSP responseStatus=7 (out of range) rejected");
+            X509.OCSP.Parse (Make_Custom_OCSP (Unknown_Hash_Alg, Sig_Alg), VT, OT);
+            Check (not OT, "Item6: OCSP CertID with unknown hashAlgorithm rejected");
+            X509.OCSP.Parse (Make_Custom_OCSP (SHA1_Alg, RSA_No_Null), VT, OT);
+            Check (not OT, "Item6: OCSP BasicOCSPResponse RSA sigAlg missing NULL rejected");
+            X509.OCSP.Parse (Make_Custom_OCSP (SHA1_Alg, RSA_Trailing), VT, OT);
+            Check (not OT, "Item6: OCSP BasicOCSPResponse sigAlg trailing bytes rejected");
+
+            --  Round 6 Red Tests: X509-R6-M1 (DP_Name_Matches reasons/cRLIssuer/empty relative),
+            --  CRL critical AKID / malformed reasonCode, OCSP explicit v1 / v2 / critical nonce
+            declare
+               --  DP_Name_Matches test: cert DistributionPoint has [0] fullName + [1] reasons
+               DPN_URI : constant X509.Byte_Seq :=
+                 TLV (16#A0#, (16#86#, 16#08#, 16#68#, 16#74#, 16#74#, 16#70#, 16#3A#, 16#2F#, 16#2F#, 16#61#));
+               --  DistributionPoint ::= SEQUENCE { [0] DPN_URI, [1] reasons BIT STRING }
+               CRL_DP_Reasons : constant X509.Byte_Seq :=
+                 TLV (16#30#, TLV (16#30#, TLV (16#A0#, DPN_URI) & (16#81#, 16#02#, 16#07#, 16#80#)));
+               --  DistributionPoint ::= SEQUENCE { [0] DPN_URI, [2] cRLIssuer }
+               CRL_DP_Issuer : constant X509.Byte_Seq :=
+                 TLV (16#30#, TLV (16#30#, TLV (16#A0#, DPN_URI) & (16#A2#, 16#04#, 16#82#, 16#02#, 16#61#, 16#62#)));
+               --  Empty relative RDN [1] length 0 on both cert and IDP
+               DPN_Empty_Rel : constant X509.Byte_Seq := (16#A1#, 16#00#);
+               CRL_DP_Empty_Rel : constant X509.Byte_Seq :=
+                 TLV (16#30#, TLV (16#30#, TLV (16#A0#, DPN_Empty_Rel)));
+               Dummy_Iss : constant X509.Byte_Seq := (16#31#, 16#02#, 16#05#, 16#00#);
+               Iss_Span : constant X509.Span := (First => 0, Last => Dummy_Iss'Last, Present => True);
+
+               --  OCSP explicit v1 ([0] EXPLICIT INTEGER 0) and v2 ([0] EXPLICIT INTEGER 1)
+               function Make_OCSP_With_Ver_And_Ext
+                 (Ver_Prefix : X509.Byte_Seq;
+                  Ext_Suffix : X509.Byte_Seq) return X509.Byte_Seq
+               is
+                  TBS_D : constant X509.Byte_Seq :=
+                    TLV (16#30#, Ver_Prefix & Resp_ID & GenTime & TLV (16#30#, SR_Good) & Ext_Suffix);
+                  Basic : constant X509.Byte_Seq :=
+                    TLV (16#30#, TBS_D & Sig_Alg & Sig_Bits);
+                  RB : constant X509.Byte_Seq :=
+                    TLV (16#A0#, TLV (16#30#, OID_Basic & TLV (16#04#, Basic)));
+               begin
+                  return TLV (16#30#, (16#0A#, 16#01#, 16#00#) & RB);
+               end Make_OCSP_With_Ver_And_Ext;
+
+               Empty_B : constant X509.Byte_Seq (1 .. 0) := (others => 0);
+               --  id-pkix-ocsp-nonce (1.3.6.1.5.5.7.48.1.2) marked CRITICAL
+               Crit_Nonce_Ext : constant X509.Byte_Seq :=
+                 TLV (16#A1#, TLV (16#30#,
+                   TLV (16#30#,
+                        (16#06#, 16#09#, 16#2B#, 16#06#, 16#01#, 16#05#, 16#05#, 16#07#, 16#30#, 16#01#, 16#02#,
+                         16#01#, 16#01#, 16#FF#,
+                         16#04#, 16#04#, 16#01#, 16#02#, 16#03#, 16#04#))));
+               --  CRL with critical AKID (RFC 5280 5.2.1 MUST be non-critical)
+               Iss_CRL : constant X509.Byte_Seq :=
+                 (16#30#, 16#0D#, 16#31#, 16#0B#, 16#30#, 16#09#,
+                  16#06#, 16#03#, 16#55#, 16#04#, 16#03#,
+                  16#13#, 16#02#, 16#43#, 16#41#);
+               T1_CRL : constant X509.Byte_Seq :=
+                 (16#17#, 16#0D#,
+                  16#32#, 16#36#, 16#30#, 16#31#, 16#30#, 16#31#,
+                  16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#5A#);
+               T2_CRL : constant X509.Byte_Seq :=
+                 (16#17#, 16#0D#,
+                  16#32#, 16#37#, 16#30#, 16#31#, 16#30#, 16#31#,
+                  16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#30#, 16#5A#);
+               CRLNum_Ext : constant X509.Byte_Seq :=
+                 TLV (16#30#, (16#06#, 16#03#, 16#55#, 16#1D#, 16#14#) & TLV (16#04#, (16#02#, 16#01#, 16#01#)));
+               Crit_AKID_Ext : constant X509.Byte_Seq :=
+                 TLV (16#30#,
+                      (16#06#, 16#03#, 16#55#, 16#1D#, 16#23#, 16#01#, 16#01#, 16#FF#)
+                      & TLV (16#04#, (16#30#, 16#04#, 16#80#, 16#02#, 16#AA#, 16#BB#)));
+               CRL_Crit_AKID : constant X509.Byte_Seq :=
+                 TLV (16#30#,
+                      TLV (16#30#, (16#02#, 16#01#, 16#01#) & Sig_Alg & Iss_CRL & T1_CRL & T2_CRL
+                           & TLV (16#A0#, TLV (16#30#, CRLNum_Ext & Crit_AKID_Ext)))
+                      & Sig_Alg & Sig_Bits);
+               --  CRL with malformed reasonCode entry extension (value 7 = invalid)
+               Bad_Reason_Entry : constant X509.Byte_Seq :=
+                 TLV (16#30#,
+                      (16#02#, 16#01#, 16#05#) & T1_CRL
+                      & TLV (16#30#,
+                             TLV (16#30#,
+                                  (16#06#, 16#03#, 16#55#, 16#1D#, 16#15#)
+                                  & TLV (16#04#, (16#0A#, 16#01#, 16#07#)))));
+               CRL_Bad_Reason : constant X509.Byte_Seq :=
+                 TLV (16#30#,
+                      TLV (16#30#, (16#02#, 16#01#, 16#01#) & Sig_Alg & Iss_CRL & T1_CRL & T2_CRL
+                           & TLV (16#30#, Bad_Reason_Entry)
+                           & TLV (16#A0#, TLV (16#30#, CRLNum_Ext)))
+                      & Sig_Alg & Sig_Bits);
+               V_CRL : X509.CRL.CRL_View;
+               OK_CRL : Boolean;
+            begin
+               Check (not X509.DER_Ext.DP_Name_Matches
+                        (CRL_DP_Reasons,
+                         (First => 0, Last => CRL_DP_Reasons'Last, Present => True),
+                         Iss_Span,
+                         DPN_URI,
+                         (First => 0, Last => DPN_URI'Last, Present => True),
+                         Iss_Span),
+                      "X509-R6-M1a: DP_Name_Matches rejects DistributionPoint with [1] reasons");
+               Check (not X509.DER_Ext.DP_Name_Matches
+                        (CRL_DP_Issuer,
+                         (First => 0, Last => CRL_DP_Issuer'Last, Present => True),
+                         Iss_Span,
+                         DPN_URI,
+                         (First => 0, Last => DPN_URI'Last, Present => True),
+                         Iss_Span),
+                      "X509-R6-M1b: DP_Name_Matches rejects DistributionPoint with [2] cRLIssuer");
+               Check (not X509.DER_Ext.DP_Name_Matches
+                        (CRL_DP_Empty_Rel,
+                         (First => 0, Last => CRL_DP_Empty_Rel'Last, Present => True),
+                         Iss_Span,
+                         DPN_Empty_Rel,
+                         (First => 0, Last => DPN_Empty_Rel'Last, Present => True),
+                         Iss_Span),
+                      "X509-R6-M1c: DP_Name_Matches rejects empty nameRelativeToCRLIssuer");
+
+               X509.OCSP.Parse (Make_OCSP_With_Ver_And_Ext ((16#A0#, 16#03#, 16#02#, 16#01#, 16#00#), Empty_B), VT, OT);
+               Check (not OT, "X509-R6: OCSP explicit v1 version (DEFAULT) rejected");
+               X509.OCSP.Parse (Make_OCSP_With_Ver_And_Ext ((16#A0#, 16#03#, 16#02#, 16#01#, 16#01#), Empty_B), VT, OT);
+               Check (not OT, "X509-R6: OCSP v2 version rejected");
+               X509.OCSP.Parse (Make_OCSP_With_Ver_And_Ext (Empty_B, Crit_Nonce_Ext), VT, OT);
+               Check (not OT, "X509-R6: OCSP critical id-pkix-ocsp-nonce rejected");
+
+               X509.CRL.Parse (CRL_Crit_AKID, V_CRL, OK_CRL);
+               Check (not OK_CRL or else X509.CRL.Has_Bad_Extension (V_CRL),
+                      "X509-R6: CRL with critical AKID flagged/rejected");
+               X509.CRL.Parse (CRL_Bad_Reason, V_CRL, OK_CRL);
+               Check (not OK_CRL,
+                      "X509-R6: CRL with invalid reasonCode=7 rejected");
+            end;
+         end;
       end;
    end Test_OCSP_Failure_Status;
 

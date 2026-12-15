@@ -70,7 +70,8 @@ project sparkx509 is
       when "optimize" =>
          Build_Switches := ("-O3",     -- Optimization
                             "-gnatn",  -- Enable inlining
-                            "-fno-tree-vrp");
+                            "-fno-tree-vrp",
+                            "-fzero-call-used-regs=used");
       when "debug" =>
          Build_Switches := ("-g",   -- Debug info
                             "-Og"); -- No optimization

@@ -32,6 +32,13 @@ is
    function Next_Update     (V : CRL_View) return Date_Time    is (V.Next_Upd);
    function Sig_Algorithm   (V : CRL_View) return Algorithm_ID is (V.Sig_Algo);
    function Sig_Algorithm_2 (V : CRL_View) return Algorithm_ID is (V.Sig_Algo_2);
+
+   function Sig_Algs_Raw_Match (DER : Byte_Seq; V : CRL_View) return Boolean is
+     (V.S_Sig_Alg_1.Present
+      and then V.S_Sig_Alg_2.Present
+      and then Spans_Equal (DER, V.S_Sig_Alg_1, V.S_Sig_Alg_2));
+
+   function Has_Entry_Extensions (V : CRL_View) return Boolean is (V.Has_Entry_Ext);
    function Sig_Length      (V : CRL_View) return N32          is (V.Sig_Buf_Len);
    function Revoked_Count   (V : CRL_View) return N32          is (V.Revoked_Num);
 
@@ -71,30 +78,34 @@ is
    ----------------------------------------------------------------------------
 
    procedure Parse_Entry
-     (DER        : in     Byte_Seq;
-      Pos        : in out N32;
-      Serial     :    out Span;
-      Rev_Date   :    out Date_Time;
-      Has_Reason :    out Boolean;
-      Reason     :    out Natural;
-      Crit_Ext   :    out Boolean;
-      OK         : in out Boolean)
+     (DER           : in     Byte_Seq;
+      Pos           : in out N32;
+      Serial        :    out Span;
+      Rev_Date      :    out Date_Time;
+      Has_Reason    :    out Boolean;
+      Reason        :    out Natural;
+      Crit_Ext      :    out Boolean;
+      Has_Entry_Ext :    out Boolean;
+      OK            : in out Boolean)
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last,
         Post => (if OK then
                    Pos > Pos'Old and Pos <= DER'Last + 1
                    and Serial.Present
-                   and Span_In_Range (Serial, DER'Last))
+                   and Span_In_Range (Serial, DER'Last)
+                   and Is_Valid_Date_Time (Rev_Date)
+                   and (if Has_Reason then Reason <= 10 and Reason /= 7))
    is
       Entry_Len : N32;
       Entry_End : N32;
       Ser_Len   : N32;
    begin
-      Serial     := (0, 0, False);
-      Rev_Date   := (others => 0);
-      Has_Reason := False;
-      Reason     := 0;
-      Crit_Ext   := False;
+      Serial        := (0, 0, False);
+      Rev_Date      := (others => 0);
+      Has_Reason    := False;
+      Reason        := 0;
+      Crit_Ext      := False;
+      Has_Entry_Ext := False;
 
       Parse_Sequence_Hdr (DER, Pos, Entry_Len, OK);
       if not OK then return; end if;
@@ -125,6 +136,7 @@ is
 
       --  crlEntryExtensions Extensions OPTIONAL
       if Pos < Entry_End then
+         Has_Entry_Ext := True;
          declare
             Max_Entry_Exts : constant := 16;
             type Entry_OID_Array is array (1 .. Max_Entry_Exts) of Span;
@@ -144,6 +156,8 @@ is
                pragma Loop_Invariant (Pos <= DER'Last);
                pragma Loop_Invariant (Pos > Pos'Loop_Entry - 1);
                pragma Loop_Invariant (Exts_End = Entry_End);
+               pragma Loop_Invariant
+                 (if Has_Reason then Reason <= 10 and Reason /= 7);
                pragma Loop_Invariant
                  (for all K in 1 .. Seen_Count =>
                     Span_In_Range (Seen_OIDs (K), DER'Last));
@@ -177,18 +191,37 @@ is
                   Seen_OIDs (Seen_Count) := Cur_OID;
 
                   if OID_Match (DER, OID_Start, OID_Len, OID_REASON_CODE) then
-                     --  CRLReason ::= ENUMERATED, single octet value (0..6, 8..10)
-                     if Val_Len = 3
-                       and then DER (Val_Start) = TAG_ENUMERATED
-                       and then DER (Val_Start + 1) = 1
-                       and then DER (Val_Start + 2) <= 10
-                       and then DER (Val_Start + 2) /= 7
+                     --  RFC 5280 §5.3.1: reasonCode MUST be non-critical and a valid
+                     --  CRLReason ENUMERATED (0..6, 8..10). Fail closed if malformed.
+                     if Critical
+                       or else Val_Len /= 3
+                       or else DER (Val_Start) /= TAG_ENUMERATED
+                       or else DER (Val_Start + 1) /= 1
+                       or else DER (Val_Start + 2) > 10
+                       or else DER (Val_Start + 2) = 7
                      then
-                        Has_Reason := True;
-                        Reason := Natural (DER (Val_Start + 2));
+                        OK := False;
+                        return;
                      end if;
+                     Has_Reason := True;
+                     Reason := Natural (DER (Val_Start + 2));
                   elsif OID_Match (DER, OID_Start, OID_Len, OID_INVALIDITY_DATE) then
-                     null;
+                     --  RFC 5280 §5.3.2: invalidityDate MUST be non-critical and a
+                     --  valid GeneralizedTime consuming extnValue exactly.
+                     if Critical then
+                        OK := False;
+                        return;
+                     end if;
+                     declare
+                        Inv_P : N32 := Val_Start;
+                        Inv_T : Date_Time;
+                     begin
+                        Parse_Generalized_Time_TLV (DER, Inv_P, Inv_T, OK);
+                        if not OK or else Inv_P /= Val_Start + Val_Len then
+                           OK := False;
+                           return;
+                        end if;
+                     end;
                   elsif Critical then
                      --  certificateIssuer (5.3.3) or anything else critical
                      Crit_Ext := True;
@@ -214,9 +247,7 @@ is
    ----------------------------------------------------------------------------
 
    procedure Parse_IDP
-     (DER       : in     Byte_Seq;
-      Val_Start : in     N32;
-      Val_Len   : in     N32;
+     (Ext       : in     Byte_Seq;
       Has_DP    :    out Boolean;
       DP_Name   :    out Span;
       Only_User :    out Boolean;
@@ -225,51 +256,69 @@ is
       Indirect  :    out Boolean;
       Only_Attr :    out Boolean;
       OK        : in out Boolean)
-   with Pre  => OK and DER'First = 0 and DER'Last < N32'Last
-                and Val_Len > 0 and Can_Read (DER, Val_Start, Val_Len),
-        Post => Span_In_Range (DP_Name, DER'Last)
+   with Pre  => OK and Ext'Length > 0 and Ext'Last < N32'Last,
+        Post => Span_In_Range (DP_Name, Ext'Last)
    is
-      P       : N32 := Val_Start;
-      Seq_Len : N32;
-      Seq_End : N32;
+      P              : N32 := Ext'First;
+      Seq_Len        : N32;
+      Seq_End        : N32;
+      Last_Tag_Order : Natural := 0;
    begin
       Has_DP := False; Only_User := False; Only_CA := False;
       Reasons := False; Indirect := False; Only_Attr := False;
       DP_Name := (0, 0, False);
 
-      Parse_Sequence_Hdr (DER, P, Seq_Len, OK);
+      Parse_Sequence_Hdr (Ext, P, Seq_Len, OK);
       if not OK then return; end if;
       Seq_End := P + Seq_Len;
-      if Seq_End /= Val_Start + Val_Len then OK := False; return; end if;
+      if Seq_End /= Ext'Last + 1 then OK := False; return; end if;
 
       while OK and then P < Seq_End loop
-         pragma Loop_Invariant (P <= DER'Last);
-         pragma Loop_Invariant (Seq_End <= DER'Last + 1);
-         pragma Loop_Invariant (Span_In_Range (DP_Name, DER'Last));
+         pragma Loop_Invariant (P in Ext'Range);
+         pragma Loop_Invariant (Seq_End = Ext'Last + 1);
+         pragma Loop_Invariant (Span_In_Range (DP_Name, Ext'Last));
          pragma Loop_Variant (Increases => P);
          declare
-            Tag  : constant Byte := DER (P);
-            Len  : N32;
-            Flag : Boolean := False;
+            Tag       : constant Byte := Ext (P);
+            Tag_Order : Natural;
+            Len       : N32;
+            Flag      : Boolean;
          begin
+            case Tag is
+               when 16#A0# => Tag_Order := 1;
+               when 16#81# => Tag_Order := 2;
+               when 16#82# => Tag_Order := 3;
+               when 16#83# => Tag_Order := 4;
+               when 16#84# => Tag_Order := 5;
+               when 16#85# => Tag_Order := 6;
+               when others => OK := False; return;
+            end case;
+            --  RFC 5280 §5.2.5: SEQUENCE fields MUST appear in order and at most once.
+            if Tag_Order <= Last_Tag_Order then
+               OK := False;
+               return;
+            end if;
+            Last_Tag_Order := Tag_Order;
+
             P := P + 1;
-            if P > DER'Last then OK := False; return; end if;
-            Parse_Length (DER, P, Len, OK);
+            if P > Ext'Last then OK := False; return; end if;
+            Parse_Length (Ext, P, Len, OK);
             if not OK then return; end if;
-            if not Can_Read (DER, P, Len) then OK := False; return; end if;
+            if not Can_Read (Ext, P, Len) then OK := False; return; end if;
             case Tag is
                when 16#A0# =>
-                  --  [0] EXPLICIT DistributionPointName: keep its TLV
-                  Has_DP := True;
-                  if Len > 0 then
-                     DP_Name := Make_Span (DER, P, Len);
-                  end if;
-               when 16#81# | 16#82# | 16#84# | 16#85# =>
-                  --  IMPLICIT BOOLEAN: must be 1 canonical octet (0x00 or 0xFF)
-                  if Len /= 1 or else not Is_Canonical_DER_Boolean (DER (P)) then
+                  --  [0] EXPLICIT DistributionPointName: must be non-empty TLV
+                  if Len = 0 then
                      OK := False; return;
                   end if;
-                  Flag := (DER (P) = 16#FF#);
+                  Has_DP := True;
+                  DP_Name := Make_Span (Ext, P, Len);
+               when 16#81# | 16#82# | 16#84# | 16#85# =>
+                  --  IMPLICIT BOOLEAN DEFAULT FALSE (X.690 §11.5: explicit FALSE is non-DER)
+                  if Len /= 1 or else Ext (P) /= 16#FF# then
+                     OK := False; return;
+                  end if;
+                  Flag := True;
                   case Tag is
                      when 16#81# => Only_User := Flag;
                      when 16#82# => Only_CA   := Flag;
@@ -300,9 +349,18 @@ is
                 and Span_In_Range (V.S_CRL_Number, DER'Last)
                 and Span_In_Range (V.S_IDP_DP, DER'Last),
         Post => (if OK then Pos <= DER'Last + 1)
+                and V.CRL_Version = V'Old.CRL_Version
+                and V.Has_Entry_Ext = V'Old.Has_Entry_Ext
+                and V.Sig_Algo = V'Old.Sig_Algo
+                and V.Sig_Algo_2 = V'Old.Sig_Algo_2
+                and V.S_Sig_Alg_1 = V'Old.S_Sig_Alg_1
+                and V.S_Sig_Alg_2 = V'Old.S_Sig_Alg_2
                 and V.S_TBS = V'Old.S_TBS
                 and V.S_Issuer_Raw = V'Old.S_Issuer_Raw
                 and V.S_Revoked = V'Old.S_Revoked
+                and V.This_Upd = V'Old.This_Upd
+                and V.Has_Next = V'Old.Has_Next
+                and V.Next_Upd = V'Old.Next_Upd
                 and Span_In_Range (V.S_AKID, DER'Last)
                 and Span_In_Range (V.S_CRL_Number, DER'Last)
                 and Span_In_Range (V.S_IDP_DP, DER'Last)
@@ -332,9 +390,18 @@ is
          pragma Loop_Invariant (Span_In_Range (V.S_AKID, DER'Last));
          pragma Loop_Invariant (Span_In_Range (V.S_CRL_Number, DER'Last));
          pragma Loop_Invariant (Span_In_Range (V.S_IDP_DP, DER'Last));
+         pragma Loop_Invariant (V.CRL_Version = V'Loop_Entry.CRL_Version);
+         pragma Loop_Invariant (V.Has_Entry_Ext = V'Loop_Entry.Has_Entry_Ext);
+         pragma Loop_Invariant (V.Sig_Algo = V'Loop_Entry.Sig_Algo);
+         pragma Loop_Invariant (V.Sig_Algo_2 = V'Loop_Entry.Sig_Algo_2);
+         pragma Loop_Invariant (V.S_Sig_Alg_1 = V'Loop_Entry.S_Sig_Alg_1);
+         pragma Loop_Invariant (V.S_Sig_Alg_2 = V'Loop_Entry.S_Sig_Alg_2);
          pragma Loop_Invariant (V.S_TBS = V'Loop_Entry.S_TBS);
          pragma Loop_Invariant (V.S_Issuer_Raw = V'Loop_Entry.S_Issuer_Raw);
          pragma Loop_Invariant (V.S_Revoked = V'Loop_Entry.S_Revoked);
+         pragma Loop_Invariant (V.This_Upd = V'Loop_Entry.This_Upd);
+         pragma Loop_Invariant (V.Has_Next = V'Loop_Entry.Has_Next);
+         pragma Loop_Invariant (V.Next_Upd = V'Loop_Entry.Next_Upd);
          pragma Loop_Invariant (Seen_Count <= Max_CRL_Exts);
          pragma Loop_Invariant
            (for all K in 1 .. Seen_Count =>
@@ -386,6 +453,10 @@ is
 
             if OID_Match (DER, OID_Start, OID_Len, OID_AKID) then
                --  AuthorityKeyIdentifier ::= SEQUENCE { [0] keyIdentifier ... }
+               --  RFC 5280 §5.2.1: MUST be non-critical and exact SEQUENCE fit.
+               if Critical then
+                  V.Bad_Ext := True;
+               end if;
                declare
                   P       : N32 := Val_Start;
                   A_Len   : N32;
@@ -394,6 +465,9 @@ is
                   Parse_Sequence_Hdr (DER, P, A_Len, OK);
                   if not OK then return; end if;
                   A_End := P + A_Len;
+                  if A_End /= Val_Start + Val_Len then
+                     OK := False; return;
+                  end if;
                   if P < A_End and then DER (P) = AKID_TAG_KEY_ID then
                      declare
                         K_Len : N32;
@@ -402,11 +476,12 @@ is
                         if P > DER'Last then OK := False; return; end if;
                         Parse_Length (DER, P, K_Len, OK);
                         if not OK then return; end if;
-                        if K_Len > 0 and then Can_Read (DER, P, K_Len)
-                          and then P + K_Len <= A_End
+                        if K_Len = 0 or else not Can_Read (DER, P, K_Len)
+                          or else P + K_Len > A_End
                         then
-                           V.S_AKID := Make_Span (DER, P, K_Len);
+                           OK := False; return;
                         end if;
+                        V.S_AKID := Make_Span (DER, P, K_Len);
                      end;
                   end if;
                end;
@@ -438,7 +513,7 @@ is
 
             elsif OID_Match (DER, OID_Start, OID_Len, OID_IDP) then
                V.IDP_Present := True;
-               Parse_IDP (DER, Val_Start, Val_Len,
+               Parse_IDP (DER (Val_Start .. Val_Start + Val_Len - 1),
                           V.IDP_DP, V.S_IDP_DP, V.IDP_User, V.IDP_CA, V.IDP_Reasons,
                           V.IDP_Indirect, V.IDP_Attr, OK);
                if not OK then return; end if;
@@ -483,6 +558,7 @@ is
             S_TBS => (0, 0, False), S_Issuer_Raw => (0, 0, False),
             S_Revoked => (0, 0, False), S_AKID => (0, 0, False),
             S_CRL_Number => (0, 0, False), S_IDP_DP => (0, 0, False),
+            S_Sig_Alg_1 => (0, 0, False), S_Sig_Alg_2 => (0, 0, False),
             This_Upd => (others => 0), Next_Upd => (others => 0),
             Has_Next => False,
             Sig_Algo => Algo_Unknown, Sig_Algo_2 => Algo_Unknown,
@@ -491,7 +567,7 @@ is
             IDP_Present => False, IDP_DP => False, IDP_User => False,
             IDP_CA => False, IDP_Reasons => False, IDP_Indirect => False,
             IDP_Attr => False, Unknown_Crit => False, Bad_Ext => False,
-            Crit_Entry_Ext => False);
+            Crit_Entry_Ext => False, Has_Entry_Ext => False);
       V  := C;
       OK := False;
 
@@ -530,34 +606,10 @@ is
          end;
       end if;
 
-      --  signature AlgorithmIdentifier
+      --  signature AlgorithmIdentifier (strict parameter & trailing-byte validation)
       if Pos >= TBS_End then return; end if;
-      declare
-         Alg_Len : N32;
-         Alg_End : N32;
-      begin
-         Parse_Sequence_Hdr (DER, Pos, Alg_Len, Valid);
-         if not Valid then return; end if;
-         Alg_End := Pos + Alg_Len;
-         if Pos >= Alg_End then return; end if;
-         Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, Valid);
-         if not Valid or else Pos > Alg_End then return; end if;
-         if C.Sig_Algo = Algo_RSA_PSS then
-            declare
-               PSS_OK : Boolean;
-            begin
-               Parse_RSA_PSS_Params (DER, Pos, Alg_End, C.Sig_Algo, PSS_OK);
-               if not PSS_OK then
-                  return;
-               end if;
-            end;
-         end if;
-         if Is_Post_Quantum_Algorithm (C.Sig_Algo) and then Pos /= Alg_End then
-            return;
-         end if;
-         Pos := Alg_End;  --  skip parameters
-         if Pos > TBS_End then return; end if;
-      end;
+      Parse_Sig_Algorithm_ID (DER, Pos, C.Sig_Algo, C.S_Sig_Alg_1, Valid);
+      if not Valid or else Pos > TBS_End then return; end if;
 
       --  issuer Name
       if Pos >= TBS_End then return; end if;
@@ -607,18 +659,27 @@ is
             while Valid and then Pos < R_End loop
                pragma Loop_Invariant (Pos <= DER'Last);
                pragma Loop_Invariant (R_End <= DER'Last + 1);
+               pragma Loop_Invariant (if C.CRL_Version = 1 then not C.Has_Entry_Ext);
                pragma Loop_Variant (Increases => Pos);
                declare
-                  Serial     : Span;
-                  Rev_Date   : Date_Time;
-                  Has_Reason : Boolean;
-                  Reason     : Natural;
-                  Crit_Ext   : Boolean;
+                  Serial        : Span;
+                  Rev_Date      : Date_Time;
+                  Has_Reason    : Boolean;
+                  Reason        : Natural;
+                  Crit_Ext      : Boolean;
+                  Entry_Has_Ext : Boolean;
                begin
                   Parse_Entry (DER, Pos, Serial, Rev_Date, Has_Reason,
-                               Reason, Crit_Ext, Valid);
+                               Reason, Crit_Ext, Entry_Has_Ext, Valid);
                   if not Valid then return; end if;
                   if Pos > R_End then return; end if;
+                  --  RFC 5280 §5.1.2.1 / §5.1.2.6: crlEntryExtensions require v2 CRL
+                  if Entry_Has_Ext then
+                     if C.CRL_Version = 1 then
+                        return;
+                     end if;
+                     C.Has_Entry_Ext := True;
+                  end if;
                   if Crit_Ext then C.Crit_Entry_Ext := True; end if;
                   if Count < N32'Last then Count := Count + 1; end if;
                end;
@@ -646,31 +707,15 @@ is
 
       --  signatureAlgorithm AlgorithmIdentifier (outer)
       if Pos > DER'Last then return; end if;
-      declare
-         Alg_Len : N32;
-         Alg_End : N32;
-      begin
-         Parse_Sequence_Hdr (DER, Pos, Alg_Len, Valid);
-         if not Valid then return; end if;
-         Alg_End := Pos + Alg_Len;
-         if Pos >= Alg_End then return; end if;
-         Parse_Algorithm_OID (DER, Pos, C.Sig_Algo_2, Valid);
-         if not Valid or else Pos > Alg_End then return; end if;
-         if C.Sig_Algo_2 = Algo_RSA_PSS then
-            declare
-               PSS_OK : Boolean;
-            begin
-               Parse_RSA_PSS_Params (DER, Pos, Alg_End, C.Sig_Algo_2, PSS_OK);
-               if not PSS_OK then
-                  return;
-               end if;
-            end;
-         end if;
-         if Is_Post_Quantum_Algorithm (C.Sig_Algo_2) and then Pos /= Alg_End then
-            return;
-         end if;
-         Pos := Alg_End;
-      end;
+      Parse_Sig_Algorithm_ID (DER, Pos, C.Sig_Algo_2, C.S_Sig_Alg_2, Valid);
+      if not Valid then return; end if;
+      --  RFC 5280 §5.1.1.2: TBSCertList.signature and outer signatureAlgorithm
+      --  MUST be identical byte-for-byte.
+      if C.Sig_Algo_2 /= C.Sig_Algo
+        or else not Spans_Equal (DER, C.S_Sig_Alg_1, C.S_Sig_Alg_2)
+      then
+         return;
+      end if;
 
       --  signatureValue BIT STRING
       if Pos > DER'Last or else DER (Pos) /= TAG_BITSTRING then return; end if;
@@ -738,10 +783,11 @@ is
             E_Date   : Date_Time;
             E_HasR   : Boolean;
             E_Reason : Natural;
-            E_Crit   : Boolean;
+            E_Crit    : Boolean;
+            E_Has_Ext : Boolean;
          begin
             Parse_Entry (DER, Pos, E_Serial, E_Date, E_HasR, E_Reason,
-                         E_Crit, OK);
+                         E_Crit, E_Has_Ext, OK);
             if not OK then return; end if;
             if Pos > R_End then return; end if;
 

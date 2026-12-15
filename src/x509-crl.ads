@@ -34,7 +34,22 @@ is
       V   :    out CRL_View;
       OK  :    out Boolean)
    with Pre  => DER'First = 0 and DER'Last < N32'Last,
-        Post => (if OK then Is_Valid (V) and Spans_Valid (V, DER'Last));
+        Post => (if OK then
+                   Is_Valid (V)
+                   and then Spans_Valid (V, DER'Last)
+                   and then Version (V) in 1 | 2
+                   and then TBS (V).Present
+                   and then Issuer_Raw (V).Present
+                   and then Is_Valid_Date_Time (This_Update (V))
+                   and then (if Has_Next_Update (V) then
+                               Is_Valid_Date_Time (Next_Update (V)))
+                   and then Sig_Algorithm (V) /= Algo_Unknown
+                   and then Is_Valid_Sig_Algorithm (Sig_Algorithm (V))
+                   and then Sig_Algorithm_2 (V) = Sig_Algorithm (V)
+                   and then Sig_Algs_Raw_Match (DER, V)
+                   and then Sig_Length (V) in 1 .. Max_Sig_Bytes
+                   and then (if Version (V) = 1 then
+                               not Has_Entry_Extensions (V)));
 
    ----------------------------------------------------------------------------
    --  TBSCertList fields
@@ -61,6 +76,17 @@ is
    --  to be identical.
    function Sig_Algorithm   (V : CRL_View) return Algorithm_ID;
    function Sig_Algorithm_2 (V : CRL_View) return Algorithm_ID;
+
+   --  True when the raw DER AlgorithmIdentifier TLV in TBSCertList.signature
+   --  equals the outer CertificateList.signatureAlgorithm byte-for-byte
+   --  (RFC 5280 §5.1.1.2).
+   function Sig_Algs_Raw_Match (DER : Byte_Seq; V : CRL_View) return Boolean
+   with Pre => DER'First = 0 and DER'Last < N32'Last
+               and Spans_Valid (V, DER'Last);
+
+   --  True when any revokedCertificates entry carries crlEntryExtensions
+   --  (RFC 5280 §5.1.2.6: only permitted in v2 CRLs).
+   function Has_Entry_Extensions (V : CRL_View) return Boolean;
 
    function Sig_Length (V : CRL_View) return N32;
    function Sig_Data   (V : CRL_View) return Byte_Seq
@@ -133,10 +159,14 @@ is
       Revocation_Date :    out Date_Time;
       Has_Reason      :    out Boolean;
       Reason          :    out Natural)
-   with Pre => DER'First = 0 and DER'Last < N32'Last
-               and Is_Valid (V) and Spans_Valid (V, DER'Last)
-               and Serial'Length > 0
-               and Serial'Length <= Max_Serial_Bytes;
+   with Pre  => DER'First = 0 and DER'Last < N32'Last
+                and Is_Valid (V) and Spans_Valid (V, DER'Last)
+                and Serial'Length > 0
+                and Serial'Length <= Max_Serial_Bytes,
+        Post => (if not Found then not Has_Reason
+                 else Is_Valid_Date_Time (Revocation_Date)
+                      and then (if Has_Reason then
+                                  Reason <= 10 and Reason /= 7));
 
 private
 
@@ -150,6 +180,8 @@ private
       S_AKID          : Span;
       S_CRL_Number    : Span;
       S_IDP_DP        : Span;   --  IDP DistributionPointName TLV
+      S_Sig_Alg_1     : Span;   --  inner TBSCertList.signature TLV
+      S_Sig_Alg_2     : Span;   --  outer CertificateList.signatureAlgorithm TLV
 
       This_Upd        : Date_Time;
       Next_Upd        : Date_Time;
@@ -174,6 +206,7 @@ private
       Unknown_Crit    : Boolean      := False;
       Bad_Ext         : Boolean      := False;
       Crit_Entry_Ext  : Boolean      := False;
+      Has_Entry_Ext   : Boolean      := False;
    end record;
 
    function Spans_Valid (V : CRL_View; DER_Last : N32) return Boolean is
@@ -182,7 +215,9 @@ private
       and then Span_In_Range (V.S_Revoked, DER_Last)
       and then Span_In_Range (V.S_AKID, DER_Last)
       and then Span_In_Range (V.S_CRL_Number, DER_Last)
-      and then Span_In_Range (V.S_IDP_DP, DER_Last));
+      and then Span_In_Range (V.S_IDP_DP, DER_Last)
+      and then Span_In_Range (V.S_Sig_Alg_1, DER_Last)
+      and then Span_In_Range (V.S_Sig_Alg_2, DER_Last));
 
    function Is_Valid (V : CRL_View) return Boolean is (V.Valid_Flag);
 
