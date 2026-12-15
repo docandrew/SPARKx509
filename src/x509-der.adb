@@ -97,17 +97,6 @@ is
       Parse_Length (DER, Pos, Len, OK);
    end Parse_Sequence;
 
-   procedure Enter_Sequence
-     (DER : in     Byte_Seq;
-      Pos : in out N32;
-      OK  : in out Boolean)
-   is
-      pragma Warnings (Off, """Len"" is set by ""Parse_Sequence"" but not used");
-      Len : N32;
-   begin
-      Parse_Sequence (DER, Pos, Len, OK);
-   end Enter_Sequence;
-
    procedure Parse_Explicit_Tag
      (DER      : in     Byte_Seq;
       Pos      : in out N32;
@@ -286,12 +275,118 @@ is
          Algo := Algo_EC_P256;
       elsif OID_Match (DER, Start, Len, OID_P384) then
          Algo := Algo_EC_P384;
-      elsif OID_Prefix_Match (DER, Start, Len, OID_EC) then
+      elsif OID_Match (DER, Start, Len, OID_EC) then
          Algo := Algo_Unknown;
       end if;
 
       Skip (DER, Pos, Len, OK);
    end Parse_Algorithm_OID;
+
+   procedure Parse_Sig_Algorithm_OID
+     (DER  : in     Byte_Seq;
+      Pos  : in out N32;
+      Algo :    out Algorithm_ID;
+      OK   : in out Boolean)
+   is
+      Len   : N32;
+      Start : N32;
+   begin
+      Algo := Algo_Unknown;
+      if DER (Pos) /= TAG_OID then OK := False; return; end if;
+      Pos := Pos + 1;
+      if Pos > DER'Last then OK := False; return; end if;
+      Parse_Length (DER, Pos, Len, OK);
+      if not OK then return; end if;
+      Start := Pos;
+
+      if OID_Match (DER, Start, Len, OID_SHA1_RSA) then
+         Algo := Algo_RSA_PKCS1_SHA1;
+      elsif OID_Match (DER, Start, Len, OID_SHA256_RSA) then
+         Algo := Algo_RSA_PKCS1_SHA256;
+      elsif OID_Match (DER, Start, Len, OID_SHA384_RSA) then
+         Algo := Algo_RSA_PKCS1_SHA384;
+      elsif OID_Match (DER, Start, Len, OID_SHA512_RSA) then
+         Algo := Algo_RSA_PKCS1_SHA512;
+      elsif OID_Match (DER, Start, Len, OID_RSA_PSS) then
+         Algo := Algo_RSA_PSS;
+      elsif OID_Match (DER, Start, Len, OID_ECDSA_SHA256) then
+         Algo := Algo_ECDSA_P256_SHA256;
+      elsif OID_Match (DER, Start, Len, OID_ECDSA_SHA384) then
+         Algo := Algo_ECDSA_P384_SHA384;
+      elsif OID_Match (DER, Start, Len, OID_Ed25519) then
+         Algo := Algo_Ed25519;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_44) then
+         Algo := Algo_ML_DSA_44;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_65) then
+         Algo := Algo_ML_DSA_65;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_87) then
+         Algo := Algo_ML_DSA_87;
+      end if;
+
+      Skip (DER, Pos, Len, OK);
+   end Parse_Sig_Algorithm_OID;
+
+   procedure Parse_SPKI_Algorithm_OID
+     (DER          : in     Byte_Seq;
+      Pos          : in out N32;
+      Algo         :    out Algorithm_ID;
+      Is_EC_PubKey :    out Boolean;
+      OK           : in out Boolean)
+   is
+      Len   : N32;
+      Start : N32;
+   begin
+      Algo         := Algo_Unknown;
+      Is_EC_PubKey := False;
+      if DER (Pos) /= TAG_OID then OK := False; return; end if;
+      Pos := Pos + 1;
+      if Pos > DER'Last then OK := False; return; end if;
+      Parse_Length (DER, Pos, Len, OK);
+      if not OK then return; end if;
+      Start := Pos;
+
+      if OID_Match (DER, Start, Len, OID_RSA) then
+         Algo := Algo_RSA;
+      elsif OID_Match (DER, Start, Len, OID_Ed25519) then
+         Algo := Algo_Ed25519;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_44) then
+         Algo := Algo_ML_DSA_44;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_65) then
+         Algo := Algo_ML_DSA_65;
+      elsif OID_Match (DER, Start, Len, OID_ML_DSA_87) then
+         Algo := Algo_ML_DSA_87;
+      elsif OID_Match (DER, Start, Len, OID_EC) then
+         Is_EC_PubKey := True;
+      end if;
+
+      Skip (DER, Pos, Len, OK);
+   end Parse_SPKI_Algorithm_OID;
+
+   procedure Parse_EC_Curve_OID
+     (DER   : in     Byte_Seq;
+      Pos   : in out N32;
+      Curve :    out Algorithm_ID;
+      OK    : in out Boolean)
+   is
+      Len   : N32;
+      Start : N32;
+   begin
+      Curve := Algo_Unknown;
+      if DER (Pos) /= TAG_OID then OK := False; return; end if;
+      Pos := Pos + 1;
+      if Pos > DER'Last then OK := False; return; end if;
+      Parse_Length (DER, Pos, Len, OK);
+      if not OK then return; end if;
+      Start := Pos;
+
+      if OID_Match (DER, Start, Len, OID_P256) then
+         Curve := Algo_EC_P256;
+      elsif OID_Match (DER, Start, Len, OID_P384) then
+         Curve := Algo_EC_P384;
+      end if;
+
+      Skip (DER, Pos, Len, OK);
+   end Parse_EC_Curve_OID;
 
    procedure Parse_RSA_PSS_Params
      (DER          : in     Byte_Seq;
@@ -306,11 +401,16 @@ is
          H_Algo   :    out Algorithm_ID;
          Hash_Len :    out Byte;
          Step_OK  :    out Boolean)
-      with Pre => DER'First = 0
-                  and then DER'Last < N32'Last
+      with Pre => DER'Last < N32'Last
+                  and then DER'Length > 0
+                  and then P >= DER'First
                   and then Limit <= DER'Last + 1
                   and then P <= Limit,
-           Post => (if Step_OK then P <= Limit and then Hash_Len in 32 | 48 | 64)
+           Post => (if Step_OK then
+                      P <= Limit
+                      and then P >= DER'First
+                      and then Hash_Len in 32 | 48 | 64
+                      and then H_Algo in Algo_RSA_PSS | Algo_RSA_PSS_SHA384 | Algo_RSA_PSS_SHA512)
       is
          Seq_Len   : N32;
          Seq_End   : N32;
@@ -559,7 +659,10 @@ is
       if Len = 0 then
          return True;
       end if;
-      if A.Last > DER'Last or B.Last > DER'Last then
+      if DER'Length = 0
+        or else A.First < DER'First or else B.First < DER'First
+        or else A.Last > DER'Last or else B.Last > DER'Last
+      then
          return False;
       end if;
       for I in N32 range 0 .. Len - 1 loop
@@ -583,13 +686,17 @@ is
       S_End : N32;
       OK    : Boolean := True;
    begin
-      if not Subtrees.Present then
+      if not Subtrees.Present or else DER'Length = 0
+        or else Subtrees.First < DER'First
+        or else Subtrees.Last < Subtrees.First
+        or else Subtrees.Last > DER'Last
+      then
          return False;
       end if;
       P := Subtrees.First;
       S_End := Subtrees.Last + 1;
       while OK and then P < S_End and then P <= DER'Last loop
-         pragma Loop_Invariant (DER'First = 0 and DER'Last < N32'Last);
+         pragma Loop_Invariant (DER'Last < N32'Last);
          pragma Loop_Invariant (P >= DER'First and P < S_End);
          pragma Loop_Variant (Decreases => S_End - P);
          if DER (P) /= TAG_SEQUENCE then
@@ -604,10 +711,14 @@ is
             GS_P := P + 1;
             if GS_P > DER'Last then exit; end if;
             Parse_Length (DER, GS_P, GS_Len, GS_OK);
-            if not GS_OK or else not Can_Read (DER, GS_P, GS_Len) then
+            if not GS_OK or else GS_Len = 0
+              or else not Can_Read (DER, GS_P, GS_Len)
+            then
                exit;
             end if;
-            if GS_P + GS_Len <= P then exit; end if;
+            if GS_P + GS_Len <= P or else GS_P + GS_Len > S_End then
+               exit;
+            end if;
             pragma Assert (GS_P + GS_Len > Old_P);
             if GS_P <= DER'Last and then DER (GS_P) = Tag then
                return True;

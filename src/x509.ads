@@ -58,6 +58,15 @@ is
    function Is_Post_Quantum_Algorithm (Algo : Algorithm_ID) return Boolean is
      (Algo in Algo_ML_DSA_44 | Algo_ML_DSA_65 | Algo_ML_DSA_87);
 
+   --  Algorithm domain separation (X509-H4): public-key OIDs must never be
+   --  accepted as signature algorithms, nor signature OIDs as SPKI algorithms.
+   function Is_Valid_PK_Algorithm (Algo : Algorithm_ID) return Boolean is
+     (Algo in Algo_RSA | Algo_EC_P256 | Algo_EC_P384 | Algo_Ed25519
+            | Algo_EC_Ed25519 | Algo_ML_DSA_44 | Algo_ML_DSA_65 | Algo_ML_DSA_87);
+
+   function Is_Valid_Sig_Algorithm (Algo : Algorithm_ID) return Boolean is
+     (Algo in Algo_RSA_PKCS1_SHA1 .. Algo_ML_DSA_87);
+
    ----------------------------------------------------------------------------
    --  Span: a byte range [First..Last] into the DER buffer
    --  Present = False means the field was not found during parsing.
@@ -161,7 +170,16 @@ is
                    and then PK_Length (Cert) <= Max_PK_Bytes
                    and then Sig_Length (Cert) <= Max_Sig_Bytes
                    and then Is_Valid_Date_Time (Not_Before (Cert))
-                   and then Is_Valid_Date_Time (Not_After (Cert)));
+                   and then Is_Valid_Date_Time (Not_After (Cert))
+                   and then Name_Constraints_Vetted (DER, Cert)
+                   and then (PK_Algorithm (Cert) = Algo_Unknown
+                             or else Is_Valid_PK_Algorithm (PK_Algorithm (Cert)))
+                   and then (Sig_Algorithm (Cert) = Algo_Unknown
+                             or else Is_Valid_Sig_Algorithm (Sig_Algorithm (Cert)))
+                   and then (Sig_Algorithm_2 (Cert) = Algo_Unknown
+                             or else Is_Valid_Sig_Algorithm (Sig_Algorithm_2 (Cert)))
+                   and then (if Has_Unhandled_Critical_Policy (Cert) then
+                               Has_Unknown_Critical_Extension (Cert)));
 
    ----------------------------------------------------------------------------
    --  Validity & version
@@ -322,7 +340,9 @@ is
                    Is_Valid (Cert)
                    and then Hostname'Length > 0
                    and then (for all I in Hostname'Range =>
-                               Hostname (I) /= '*'));
+                               Hostname (I) /= '*'
+                               and then Hostname (I) >= '!'
+                               and then Hostname (I) <= '~'));
 
    --  CABF BR 7.1.4.3: if the cert has a Subject CN, it must be a
    --  byte-for-byte copy of a SAN dNSName or iPAddress value.
@@ -457,10 +477,18 @@ is
       Issuer         : Certificate;
       Issuer_DER     : Byte_Seq;
       Force_Check_CN : Boolean := False) return Boolean
-   with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
-               and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
-               and Spans_Valid (Cert, Cert_DER'Last)
-               and Spans_Valid (Issuer, Issuer_DER'Last);
+   with Pre  => Cert_DER'First = 0 and then Cert_DER'Last < N32'Last
+                and then Issuer_DER'First = 0 and then Issuer_DER'Last < N32'Last
+                and then Spans_Valid (Cert, Cert_DER'Last)
+                and then Spans_Valid (Issuer, Issuer_DER'Last)
+                and then Name_Constraints_Vetted (Issuer_DER, Issuer),
+        Post => (if Satisfies_Name_Constraints'Result then
+                   not (Has_Name_Constraints (Issuer)
+                        and then (Has_Bad_Ext_Content (Issuer)
+                                  or else Has_Bad_DER (Issuer)
+                                  or else (not Has_Permitted_Subtrees (Issuer)
+                                           and then not Has_Excluded_Subtrees (Issuer))))
+                   and then NC_Subtrees_Valid (Issuer_DER, Issuer));
 
    ----------------------------------------------------------------------------
    --  Structural validation getters
@@ -469,6 +497,10 @@ is
    --  True if the cert contains a critical extension we don't understand.
    --  RFC 5280: MUST reject certs with unrecognized critical extensions.
    function Has_Unknown_Critical_Extension (Cert : Certificate) return Boolean;
+   --  True if the cert carries a critical policy extension (certificatePolicies,
+   --  policyMappings, policyConstraints, or inhibitAnyPolicy) that this
+   --  validator does not enforce in path validation (RFC 5280 §4.2).
+   function Has_Unhandled_Critical_Policy (Cert : Certificate) return Boolean;
    function Has_Duplicate_Extension (Cert : Certificate) return Boolean;
    function Has_Extensions (Cert : Certificate) return Boolean;
    function Sig_Algorithm_2 (Cert : Certificate) return Algorithm_ID;
@@ -509,6 +541,86 @@ is
    --  CABF 7.1.2.1.3: AKI contains authorityCertIssuer field
    function Has_AKID_Issuer (Cert : Certificate) return Boolean;
 
+   --  RFC 5280 §4.2.1.10: NameConstraints presence and parsed subtrees
+   function Has_Name_Constraints (Cert : Certificate) return Boolean;
+   function Has_Permitted_Subtrees (Cert : Certificate) return Boolean;
+   function Has_Excluded_Subtrees (Cert : Certificate) return Boolean;
+   --  Executable RFC 5280 §4.2.1.10 structural check on every GeneralSubtree
+   --  in S (SEQUENCE tag, valid GeneralName [0]..[8], 7-bit non-NUL ASCII
+   --  IA5Strings, 8/32-byte iPAddress with contiguous mask, exact directoryName
+   --  SEQUENCE, and no trailing minimum/maximum fields).
+   function Valid_General_Subtrees
+     (DER : Byte_Seq;
+      S   : Span) return Boolean
+   with Pre  => DER'First = 0 and DER'Last < N32'Last
+                and Span_In_Range (S, DER'Last),
+        Post => (if not S.Present then Valid_General_Subtrees'Result);
+   function NC_Subtrees_Valid
+     (DER  : Byte_Seq;
+      Cert : Certificate) return Boolean
+   with Pre => DER'First = 0 and DER'Last < N32'Last
+               and Spans_Valid (Cert, DER'Last);
+   --  Validate-once NameConstraints invariant established by X509.Parse and
+   --  required as Pre by Satisfies_Name_Constraints so downstream evaluation
+   --  relies on proof rather than redundant runtime subtree re-validation.
+   --  Completed in the body (with Lemma_Name_Constraints_Vetted below) so
+   --  downstream callers (e.g. SPARKTLS Pool_Entry predicates) do not import
+   --  expanded NC subtree axioms into unrelated VCs.
+   function Name_Constraints_Vetted
+     (DER  : Byte_Seq;
+      Cert : Certificate) return Boolean
+   with Pre => DER'First = 0 and then DER'Last < N32'Last
+               and then Spans_Valid (Cert, DER'Last);
+
+   --  Always emit the ghost lemma stubs in libsparkx509 even when sparkx509
+   --  is compiled without -gnata, so downstream crates built with -gnata can
+   --  link against a release libsparkx509 without undefined ghost symbols.
+   --  Postconditions remain governed by the caller/build Post policy, and
+   --  callers built without -gnata still strip calls to these Ghost lemmas.
+   pragma Assertion_Policy (Ghost => Check);
+
+   procedure Lemma_Name_Constraints_Vetted
+     (DER  : Byte_Seq;
+      Cert : Certificate)
+   with Ghost,
+        Pre  => DER'First = 0 and then DER'Last < N32'Last
+                and then Spans_Valid (Cert, DER'Last),
+        Post => Name_Constraints_Vetted (DER, Cert) =
+                  ((if not Has_Name_Constraints (Cert) then
+                      not Has_Permitted_Subtrees (Cert)
+                      and then not Has_Excluded_Subtrees (Cert))
+                   and then
+                   (if Has_Name_Constraints (Cert)
+                       and then not Has_Bad_Ext_Content (Cert)
+                       and then not Has_Bad_DER (Cert)
+                    then (Has_Permitted_Subtrees (Cert)
+                          or else Has_Excluded_Subtrees (Cert))
+                         and then NC_Subtrees_Valid (DER, Cert)));
+
+   --  Slice-free prefix variant for fixed-capacity certificate pools so record
+   --  Type_Predicates do not embed dynamic array slices in Why3 axioms.
+   function Name_Constraints_Vetted_In
+     (Buf  : Byte_Seq;
+      Len  : N32;
+      Cert : Certificate) return Boolean
+   with Pre => Buf'First = 0
+               and then Buf'Last < N32'Last
+               and then Len > 0
+               and then Len - 1 <= Buf'Last
+               and then Spans_Valid (Cert, Len - 1);
+
+   procedure Lemma_Name_Constraints_Vetted_In
+     (Buf  : Byte_Seq;
+      Len  : N32;
+      Cert : Certificate)
+   with Ghost,
+        Pre  => Buf'First = 0
+                and then Buf'Last < N32'Last
+                and then Len > 0
+                and then Len - 1 <= Buf'Last
+                and then Spans_Valid (Cert, Len - 1),
+        Post => Name_Constraints_Vetted_In (Buf, Len, Cert)
+                  = Name_Constraints_Vetted (Buf (0 .. Len - 1), Cert);
    --  RFC 5280 §4.2.1.10: NameConstraints on a non-CA cert
    function Has_Name_Constraints_NonCA (Cert : Certificate) return Boolean;
    --  RFC 5280 §4.2.1.10: NameConstraints is non-critical
@@ -559,7 +671,9 @@ is
         and not Has_Unknown_Critical_Extension (Cert)
         and Is_Date_Valid (Cert, Now)
         and Sig_Algorithm (Cert) /= Algo_Unknown
+        and Is_Valid_Sig_Algorithm (Sig_Algorithm (Cert))
         and PK_Algorithm (Cert) /= Algo_Unknown
+        and Is_Valid_PK_Algorithm (PK_Algorithm (Cert))
         and PK_Length (Cert) > 0
         and PK_Length (Cert) <= Max_PK_Bytes
         and Sig_Length (Cert) > 0
@@ -570,6 +684,7 @@ is
         and (Version (Cert) >= 3 or else not Has_Extensions (Cert))
         and not Has_Duplicate_Extension (Cert)
         and Sig_Algorithm_2 (Cert) /= Algo_Unknown
+        and Is_Valid_Sig_Algorithm (Sig_Algorithm_2 (Cert))
         and Sig_Algorithm (Cert) = Sig_Algorithm_2 (Cert)
         and Algorithms_Valid (Cert)
         and not Has_Key_Cert_Sign_Without_CA (Cert)
@@ -594,7 +709,8 @@ is
         and not Has_Bad_CRL_DP (Cert)
         and not Has_SAN_Critical_With_Subject (Cert)
         and not Has_V3_UniqueID_NoExts (Cert)
-        and not Has_Path_Len_Without_CA (Cert));
+        and not Has_Path_Len_Without_CA (Cert)
+        and not Has_Unhandled_Critical_Policy (Cert));
 
    --  Comprehensive structural validation (everything except signature).
    --  The postcondition formally encodes RFC 5280 requirements:
@@ -614,8 +730,10 @@ is
         and Is_Date_Valid (Cert, Now)
         --  Must have known signature algorithm
         and Sig_Algorithm (Cert) /= Algo_Unknown
+        and Is_Valid_Sig_Algorithm (Sig_Algorithm (Cert))
         --  Must have known public key algorithm
         and PK_Algorithm (Cert) /= Algo_Unknown
+        and Is_Valid_PK_Algorithm (PK_Algorithm (Cert))
         and PK_Length (Cert) > 0
         and PK_Length (Cert) <= Max_PK_Bytes
         and Sig_Length (Cert) > 0
@@ -630,6 +748,7 @@ is
         and not Has_Duplicate_Extension (Cert)
         --  RFC 5280 4.1.1.2: TBS and outer sig algos must both be known and match
         and Sig_Algorithm_2 (Cert) /= Algo_Unknown
+        and Is_Valid_Sig_Algorithm (Sig_Algorithm_2 (Cert))
         and Sig_Algorithm (Cert) = Sig_Algorithm_2 (Cert)
         and Algorithms_Valid (Cert)
         --  RFC 5280 4.2.1.3: keyCertSign requires CA
@@ -733,6 +852,7 @@ private
       Ext_Key_Usage_Crit   : Boolean       := False;
       Ext_Basic_Crit       : Boolean       := False;
       Ext_Unknown_Critical : Boolean       := False;
+      Unhandled_Crit_Policy : Boolean      := False;
       Ext_Duplicate        : Boolean       := False;
       Has_Extensions       : Boolean       := False;
 
@@ -836,5 +956,28 @@ private
    function Sig_Length (Cert : Certificate) return N32 is (Cert.Sig_Buf_Len);
    function Not_Before (Cert : Certificate) return Date_Time is (Cert.Validity_Not_Before);
    function Not_After (Cert : Certificate) return Date_Time is (Cert.Validity_Not_After);
+   function Has_Name_Constraints (Cert : Certificate) return Boolean is
+     (Cert.Has_Name_Constraints);
+   function Has_Permitted_Subtrees (Cert : Certificate) return Boolean is
+     (Cert.S_Permitted_Subtrees.Present);
+   function Has_Excluded_Subtrees (Cert : Certificate) return Boolean is
+     (Cert.S_Excluded_Subtrees.Present);
+   function Has_Bad_Ext_Content (Cert : Certificate) return Boolean is
+     (Cert.Bad_Ext_Content);
+   function Has_Bad_DER (Cert : Certificate) return Boolean is
+     (Cert.Bad_DER);
+   function PK_Algorithm (Cert : Certificate) return Algorithm_ID is
+     (Cert.PK_Algo);
+   function Sig_Algorithm (Cert : Certificate) return Algorithm_ID is
+     (Cert.Sig_Algo);
+   function Sig_Algorithm_2 (Cert : Certificate) return Algorithm_ID is
+     (Cert.Sig_Algo_2);
+   function Has_Unknown_Critical_Extension (Cert : Certificate) return Boolean is
+     (Cert.Ext_Unknown_Critical);
+   function Has_Unhandled_Critical_Policy (Cert : Certificate) return Boolean is
+     (Cert.Unhandled_Crit_Policy);
+   function NC_Subtrees_Valid (DER : Byte_Seq; Cert : Certificate) return Boolean is
+     (Valid_General_Subtrees (DER, Cert.S_Permitted_Subtrees)
+      and then Valid_General_Subtrees (DER, Cert.S_Excluded_Subtrees));
 
 end X509;

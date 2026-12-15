@@ -159,6 +159,11 @@ is
             if Allow_Nonce
               and then OID_Match (DER, OID_Start, OID_Len, OID_OCSP_NONCE)
             then
+               --  RFC 6960 §4.4.1 / RFC 8954: id-pkix-ocsp-nonce MUST NOT be critical
+               if Critical then
+                  OK := False;
+                  return;
+               end if;
                Nonce_Span := Make_Span (DER, Val_Start, Val_Len);
             elsif Critical then
                Unknown_Crit := True;
@@ -180,7 +185,8 @@ is
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last,
         Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
-                 and Single_Spans_Valid (R, DER'Last))
+                 and Single_Spans_Valid (R, DER'Last)
+                 and R.Hash_Algo /= Hash_Unknown)
    is
       SR_Len : N32;
       SR_End : N32;
@@ -238,6 +244,9 @@ is
                R.Hash_Algo := Hash_SHA384;
             elsif OID_Match (DER, OID_Start, OID_Len, OID_SHA512) then
                R.Hash_Algo := Hash_SHA512;
+            else
+               --  RFC 6960 §4.1.1 / §4.3: reject unrecognized CertID hash algorithms
+               OK := False; return;
             end if;
             --  Hash AlgorithmIdentifier parameters must be absent or DER NULL
             if Pos < Alg_End then
@@ -407,12 +416,18 @@ is
       C   : in out OCSP_View;
       OK  : in out Boolean)
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
-                and DER'Last < N32'Last and Spans_Valid (C, DER'Last),
+                and DER'Last < N32'Last and Spans_Valid (C, DER'Last)
+                and C.Resp_Version = 1
+                and C.Resp_Num = 0 and C.Resp_Total = 0,
         Post => (if OK then Pos > Pos'Old and Pos <= DER'Last + 1
                  and Spans_Valid (C, DER'Last)
+                 and C.Resp_Version = 1
                  and C.S_TBS.Present
                  and C.S_Responder.Present
-                 and Is_Valid_Date_Time (C.Produced))
+                 and Is_Valid_Date_Time (C.Produced)
+                 and C.Resp_Total = N32 (C.Resp_Num)
+                 and (for all I in 1 .. C.Resp_Num =>
+                        C.Responses (I).Hash_Algo /= Hash_Unknown))
    is
       RD_Start : constant N32 := Pos;
       RD_Len   : N32;
@@ -424,29 +439,12 @@ is
       C.S_TBS := Make_Span (DER, RD_Start, RD_End - RD_Start);
 
       --  version [0] EXPLICIT Version DEFAULT v1
+      --  RFC 6960 §4.2.1 + X.690 §11.5: only v1(0) exists and because v1 is
+      --  DEFAULT, an explicit [0] version field is either non-DER (explicit v1)
+      --  or an unsupported future version (v2+). Reject whenever present.
       if Pos < RD_End and then DER (Pos) = TAG_RD_VERSION then
-         declare
-            V_End : N32;
-            V_Len : N32;
-         begin
-            Enter_Explicit (DER, Pos, TAG_RD_VERSION, V_End, OK);
-            if not OK then return; end if;
-            if V_End > RD_End then OK := False; return; end if;
-            if Pos >= V_End or else DER (Pos) /= TAG_INTEGER then
-               OK := False; return;
-            end if;
-            Pos := Pos + 1;
-            if Pos > DER'Last then OK := False; return; end if;
-            Parse_Length (DER, Pos, V_Len, OK);
-            if not OK then return; end if;
-            if V_Len /= 1 or else Pos > DER'Last or else Pos + 1 /= V_End
-              or else DER (Pos) >= 16#80#
-            then
-               OK := False; return;
-            end if;
-            C.Resp_Version := Natural (DER (Pos)) + 1;
-            Pos := V_End;
-         end;
+         OK := False;
+         return;
       end if;
 
       --  responderID CHOICE { byName [1] Name, byKey [2] KeyHash }
@@ -514,6 +512,10 @@ is
             pragma Loop_Invariant (RS_End <= DER'Last + 1);
             pragma Loop_Invariant (Spans_Valid (C, DER'Last));
             pragma Loop_Invariant (C.Resp_Num <= Max_Single_Responses);
+            pragma Loop_Invariant (C.Resp_Total = N32 (C.Resp_Num));
+            pragma Loop_Invariant
+              (for all I in 1 .. C.Resp_Num =>
+                 C.Responses (I).Hash_Algo /= Hash_Unknown);
             pragma Loop_Variant (Increases => Pos);
             declare
                R : Single_Response;
@@ -521,13 +523,16 @@ is
                Parse_Single (DER, Pos, R, OK);
                if not OK then return; end if;
                if Pos > RS_End then OK := False; return; end if;
-               if C.Resp_Num < Max_Single_Responses then
-                  C.Resp_Num := C.Resp_Num + 1;
-                  C.Responses (C.Resp_Num) := R;
+               --  X509-H3: fail closed if responses exceeds Max_Single_Responses
+               --  rather than silently dropping entries (which could drop a
+               --  Revoked status or an unknown critical singleExtension).
+               if C.Resp_Num >= Max_Single_Responses then
+                  OK := False;
+                  return;
                end if;
-               if C.Resp_Total < N32'Last then
-                  C.Resp_Total := C.Resp_Total + 1;
-               end if;
+               C.Resp_Num := C.Resp_Num + 1;
+               C.Responses (C.Resp_Num) := R;
+               C.Resp_Total := C.Resp_Total + 1;
             end;
          end loop;
          if Pos /= RS_End then OK := False; return; end if;
@@ -571,13 +576,21 @@ is
       OK        : in out Boolean)
    with Pre  => OK and DER'First = 0 and Pos <= DER'Last
                 and DER'Last < N32'Last and Basic_End <= DER'Last + 1
-                and Spans_Valid (C, DER'Last),
+                and Spans_Valid (C, DER'Last)
+                and C.Resp_Version = 1
+                and C.Resp_Num = 0 and C.Resp_Total = 0,
         Post => (if OK then Pos = Basic_End and Spans_Valid (C, DER'Last)
+                 and C.Resp_Version = 1
                  and C.S_TBS.Present
                  and C.S_Responder.Present
+                 and C.Sig_Algo /= Algo_Unknown
+                 and Is_Valid_Sig_Algorithm (C.Sig_Algo)
                  and C.Sig_Buf_Len > 0
                  and C.Sig_Buf_Len <= Max_Sig_Bytes
-                 and Is_Valid_Date_Time (C.Produced))
+                 and Is_Valid_Date_Time (C.Produced)
+                 and C.Resp_Total = N32 (C.Resp_Num)
+                 and (for all I in 1 .. C.Resp_Num =>
+                        C.Responses (I).Hash_Algo /= Hash_Unknown))
    is
       B_Len : N32;
       B_End : N32;
@@ -593,36 +606,16 @@ is
       if not OK then return; end if;
       if Pos > B_End then OK := False; return; end if;
 
-      --  signatureAlgorithm
+      --  signatureAlgorithm (strict RFC 6960 / RFC 5280 parameter validation)
       if Pos >= B_End then OK := False; return; end if;
       declare
-         Alg_Len : N32;
-         Alg_End : N32;
+         Alg_Raw : Span;
       begin
-         Parse_Sequence_Hdr (DER, Pos, Alg_Len, OK);
-         if not OK then return; end if;
-         Alg_End := Pos + Alg_Len;
-         if Alg_End > B_End or else Pos >= Alg_End then OK := False; return; end if;
-         Parse_Algorithm_OID (DER, Pos, C.Sig_Algo, OK);
-         if not OK or else Pos > Alg_End then OK := False; return; end if;
-         if C.Sig_Algo = Algo_RSA_PSS then
-            declare
-               PSS_OK : Boolean;
-            begin
-               Parse_RSA_PSS_Params (DER, Pos, Alg_End, C.Sig_Algo, PSS_OK);
-               if not PSS_OK then
-                  OK := False;
-                  return;
-               end if;
-            end;
-         end if;
-         if (Is_Post_Quantum_Algorithm (C.Sig_Algo) or else C.Sig_Algo = Algo_Ed25519)
-           and then Pos /= Alg_End
-         then
+         Parse_Sig_Algorithm_ID (DER, Pos, C.Sig_Algo, Alg_Raw, OK);
+         if not OK or else Pos > B_End or else not Alg_Raw.Present then
             OK := False;
             return;
          end if;
-         Pos := Alg_End;
       end;
 
       --  signature BIT STRING
@@ -665,6 +658,10 @@ is
                pragma Loop_Invariant (CS_End <= DER'Last + 1);
                pragma Loop_Invariant (Spans_Valid (C, DER'Last));
                pragma Loop_Invariant (C.Cert_Num <= Max_Embedded_Certs);
+               pragma Loop_Invariant (C.Resp_Total = N32 (C.Resp_Num));
+               pragma Loop_Invariant
+                 (for all I in 1 .. C.Resp_Num =>
+                    C.Responses (I).Hash_Algo /= Hash_Unknown);
                pragma Loop_Variant (Increases => Pos);
                declare
                   Cert_Start : constant N32 := Pos;
@@ -740,7 +737,7 @@ is
          when 3      => C.Resp_Status := Try_Later;
          when 5      => C.Resp_Status := Sig_Required;
          when 6      => C.Resp_Status := Unauthorized;
-         when others => C.Resp_Status := Unknown_Status;
+         when others => return;  --  RFC 6960 §4.2.1: 4 is unused; >6 is invalid
       end case;
       Pos := Pos + 3;
 

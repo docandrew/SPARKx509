@@ -10,6 +10,8 @@ tests/*/bin/
 tests/*/obj/
 tests/*/alire/
 tests/*/config/
+tests/diff_fuzz/findings/
+tests/diff_fuzz/seeds/
 
 # Ignore generated .ads and .adb
 *b__*

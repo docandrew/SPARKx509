@@ -469,15 +469,99 @@ is
          return True;
       end IP6_SAN_Matches;
 
+      --  Check if a Subject CN span looks like a DNS hostname (for legacy
+      --  CN fallback only when no SAN extension is present; RFC 6125 §6.4.4).
+      --  Matches BoringSSL's x509v3_looks_like_dns_name: optional leading
+      --  "*.", optional single trailing ".", non-empty dot-separated labels
+      --  containing only ASCII letters, digits, '_', and interior '-'.
+      function Looks_Like_DNS_Name (S : Span) return Boolean
+      with Pre => DER'First = 0 and DER'Last < N32'Last
+      is
+         Len        : N32;
+         Start_Idx  : N32;
+         End_Idx    : N32;
+         Label_Len  : N32 := 0;
+         Prev_Hyphen : Boolean := False;
+      begin
+         if not S.Present
+           or else S.Last < S.First
+           or else S.Last > DER'Last
+         then
+            return False;
+         end if;
+         Len := S.Last - S.First + 1;
+         Start_Idx := S.First;
+         End_Idx   := S.Last;
+
+         --  Allow a single trailing dot if there is at least one char before it
+         if Len > 1 and then DER (End_Idx) = 16#2E# then
+            End_Idx := End_Idx - 1;
+         end if;
+
+         --  Allow optional leading "*." wildcard prefix
+         if End_Idx - Start_Idx + 1 >= 3
+           and then DER (Start_Idx) = 16#2A#
+           and then DER (Start_Idx + 1) = 16#2E#
+         then
+            Start_Idx := Start_Idx + 2;
+         end if;
+
+         if Start_Idx > End_Idx then
+            return False;
+         end if;
+
+         for I in Start_Idx .. End_Idx loop
+            pragma Loop_Invariant (I >= Start_Idx and I <= End_Idx);
+            pragma Loop_Invariant (End_Idx <= DER'Last);
+            declare
+               B : constant Byte := DER (I);
+            begin
+               if B = 16#2E# then
+                  --  Empty label or label ending in '-'
+                  if Label_Len = 0 or else Prev_Hyphen then
+                     return False;
+                  end if;
+                  Label_Len := 0;
+                  Prev_Hyphen := False;
+               elsif B = 16#2D# then
+                  --  '-' cannot start a label
+                  if Label_Len = 0 then
+                     return False;
+                  end if;
+                  Label_Len := Label_Len + 1;
+                  Prev_Hyphen := True;
+               elsif B in 16#30# .. 16#39#
+                 or else B in 16#41# .. 16#5A#
+                 or else B in 16#61# .. 16#7A#
+                 or else B = 16#5F#
+               then
+                  Label_Len := Label_Len + 1;
+                  Prev_Hyphen := False;
+               else
+                  return False;
+               end if;
+            end;
+         end loop;
+
+         return Label_Len > 0 and then not Prev_Hyphen;
+      end Looks_Like_DNS_Name;
+
    begin  --  Matches_Hostname
       if not Cert.Valid_Flag or else Hostname'Length = 0 then
          return False;
       end if;
-      --  A requested peer hostname MUST never contain a wildcard '*'.
+      --  A requested peer hostname MUST be printable non-space ASCII and
+      --  MUST never contain a wildcard '*'.
       for I in Hostname'Range loop
          pragma Loop_Invariant
-           (for all J in Hostname'First .. I - 1 => Hostname (J) /= '*');
-         if Hostname (I) = '*' then
+           (for all J in Hostname'First .. I - 1 =>
+              Hostname (J) /= '*'
+              and then Hostname (J) >= '!'
+              and then Hostname (J) <= '~');
+         if Hostname (I) = '*'
+           or else Hostname (I) < '!'
+           or else Hostname (I) > '~'
+         then
             return False;
          end if;
       end loop;
@@ -659,10 +743,15 @@ is
          end;
       end if;
 
-      --  Fall back to Subject CN only if NO SANs at all (DNS or IP)
-      if Cert.SAN_Num = 0
+      --  RFC 6125 §6.4.4: Fall back to Subject CN ONLY if NO subjectAltName
+      --  extension is present at all (not even email/URI/otherName), and
+      --  only when the CN looks like a DNS hostname.
+      if not Cert.SAN_Ext_Value.Present
+         and then not Cert.Bad_SAN
+         and then Cert.SAN_Num = 0
          and then Cert.IP_SAN_Num = 0
          and then Cert.S_Subject_CN.Present
+         and then Looks_Like_DNS_Name (Cert.S_Subject_CN)
       then
          return Span_Matches (Cert.S_Subject_CN);
       end if;
@@ -721,21 +810,15 @@ is
          return True;
       end CI_Match;
 
-      CN : constant Span := Cert.S_Subject_CN;
-   begin
-      --  No CN => trivially satisfied (CABF BR 7.1.4.3)
-      if not CN.Present or else CN.Last < CN.First then
-         return True;
-      end if;
-
-      declare
-         CN_Len : constant N32 := Span_Length (CN);
+      function Single_CN_In_SAN (CN_First : N32; CN_Len : N32) return Boolean
+      with Pre => DER'First = 0 and DER'Last < N32'Last
+      is
       begin
          if CN_Len = 0 then
             return True;
          end if;
-         if not Can_Read (DER, CN.First, CN_Len) then
-            return False;  --  fail closed on unreadable CN span
+         if not Can_Read (DER, CN_First, CN_Len) then
+            return False;
          end if;
 
          --  Check stored DNS SANs first (fast path)
@@ -743,7 +826,7 @@ is
             if I <= Max_SANs and then Cert.SANs (I).Present then
                if CI_Match (Cert.SANs (I).First,
                             Span_Length (Cert.SANs (I)),
-                            CN.First, CN_Len)
+                            CN_First, CN_Len)
                then
                   return True;
                end if;
@@ -779,7 +862,7 @@ is
                      if not Can_Read (DER, P, GN_Len) then exit; end if;
                      pragma Assert (P > Saved_P);
                      if Tag = GN_DNS_NAME and then GN_Len > 0 then
-                        if CI_Match (P, GN_Len, CN.First, CN_Len) then
+                        if CI_Match (P, GN_Len, CN_First, CN_Len) then
                            return True;
                         end if;
                      end if;
@@ -789,153 +872,383 @@ is
             end;
          end if;
 
-         --  No SAN matched
          return False;
-      end;
-   end CN_In_SAN;
+      end Single_CN_In_SAN;
 
-   --  RFC 5280 §7.1: Compare two string values with normalization.
-   --  - Case-insensitive for PrintableString (tag 0x13) and
-   --    UTF8String (tag 0x0C)
-   --  - Collapse internal whitespace runs to single space
-   --  - Strip leading and trailing whitespace
-   --  Returns True if values are equal after normalization.
-   function Normalized_String_Equal
-     (D1 : Byte_Seq; S1 : N32; L1 : N32;
-      D2 : Byte_Seq; S2 : N32; L2 : N32) return Boolean
-   with Pre => D1'First = 0 and D1'Last < N32'Last
-               and D2'First = 0 and D2'Last < N32'Last
-               and Can_Read (D1, S1, L1)
-               and Can_Read (D2, S2, L2)
-   is
-      P1 : N32 := S1;
-      P2 : N32 := S2;
-      E1 : constant N32 := S1 + L1;
-      E2 : constant N32 := S2 + L2;
-      C1, C2 : Byte;
-
-      --  Skip whitespace (0x20, 0x09)
-      procedure Skip_WS (D : Byte_Seq; P : in out N32; E : N32)
-      with Pre => D'First = 0 and D'Last < N32'Last
-                  and E <= D'Last + 1
-      is
-      begin
-         while P < E and then P <= D'Last
-               and then (D (P) = 16#20# or D (P) = 16#09#)
-         loop
-            pragma Loop_Invariant (P >= D'First and P < E);
-            pragma Loop_Variant (Decreases => E - P);
-            P := P + 1;
-         end loop;
-      end Skip_WS;
-
-      --  Advance past a whitespace run, consuming exactly one
-      --  logical space. Returns False if no WS to consume.
-      procedure Consume_WS
-        (D     : Byte_Seq;
-         P     : in out N32;
-         E     : N32;
-         Found : out Boolean)
-      with Pre => D'First = 0 and D'Last < N32'Last
-                  and E <= D'Last + 1
-      is
-      begin
-         Found := False;
-         if P < E and then P <= D'Last
-            and then (D (P) = 16#20# or D (P) = 16#09#)
-         then
-            Found := True;
-            while P < E and then P <= D'Last
-                  and then (D (P) = 16#20# or D (P) = 16#09#)
-            loop
-               pragma Loop_Invariant (P >= D'First and P < E);
-               pragma Loop_Variant (Decreases => E - P);
-               P := P + 1;
-            end loop;
-         end if;
-      end Consume_WS;
-
-      WS1, WS2 : Boolean;
-      Fuel : N32;
+      CN   : constant Span := Cert.S_Subject_CN;
+      Subj : constant Span := Cert.S_Subject_Raw;
    begin
-      --  Strip leading whitespace
-      Skip_WS (D1, P1, E1);
-      Skip_WS (D2, P2, E2);
-      Fuel := L1 + L2;
-
-      --  Compare character by character with normalization
-      while P1 < E1 and then P2 < E2 loop
-         pragma Loop_Variant (Decreases => Fuel);
-         pragma Loop_Invariant
-           (P1 >= D1'First and P2 >= D2'First);
-         --  Strip trailing whitespace (check if remaining is all WS)
+      --  Walk EVERY OID_CN attribute in Subject DN so multiple CN attributes
+      --  cannot shadow an unlisted CN (X509-R7-M2).
+      if Subj.Present and then Subj.Last >= Subj.First then
          declare
-            T1 : N32 := P1;
-            T2 : N32 := P2;
+            SL : constant N32 := Span_Length (Subj);
          begin
-            Skip_WS (D1, T1, E1);
-            Skip_WS (D2, T2, E2);
-            --  Both at end after stripping trailing WS?
-            if T1 >= E1 and T2 >= E2 then
-               return True;
-            end if;
-            --  One at end but not the other?
-            if T1 >= E1 or T2 >= E2 then
-               return False;
+            if SL > 0 and then Can_Read (DER, Subj.First, SL) then
+               declare
+                  P      : N32 := Subj.First;
+                  E      : constant N32 := Subj.First + SL;
+                  Set_L  : N32;
+                  Set_E  : N32;
+                  Seq_L  : N32;
+                  Seq_E  : N32;
+                  OID_L  : N32;
+                  Val_L  : N32;
+                  L_OK   : Boolean;
+               begin
+                  while P < E and then P <= DER'Last loop
+                     pragma Loop_Variant (Decreases => E - P);
+                     pragma Loop_Invariant (P >= Subj.First and P <= E);
+                     if DER (P) /= TAG_SET then return False; end if;
+                     P := P + 1;
+                     if P > DER'Last then return False; end if;
+                     L_OK := True;
+                     Parse_Length (DER, P, Set_L, L_OK);
+                     if not L_OK or else Set_L = 0 or else not Can_Read (DER, P, Set_L)
+                       or else P + Set_L > E
+                     then
+                        return False;
+                     end if;
+                     Set_E := P + Set_L;
+                     while P < Set_E and then P <= DER'Last loop
+                        pragma Loop_Variant (Decreases => Set_E - P);
+                        pragma Loop_Invariant (P >= Subj.First and P <= Set_E and Set_E <= E);
+                        if DER (P) /= TAG_SEQUENCE then return False; end if;
+                        P := P + 1;
+                        if P > DER'Last then return False; end if;
+                        L_OK := True;
+                        Parse_Length (DER, P, Seq_L, L_OK);
+                        if not L_OK or else Seq_L = 0 or else not Can_Read (DER, P, Seq_L)
+                          or else P + Seq_L > Set_E
+                        then
+                           return False;
+                        end if;
+                        Seq_E := P + Seq_L;
+                        if P >= Seq_E or else P > DER'Last or else DER (P) /= TAG_OID then
+                           return False;
+                        end if;
+                        P := P + 1;
+                        if P > DER'Last then return False; end if;
+                        L_OK := True;
+                        Parse_Length (DER, P, OID_L, L_OK);
+                        if not L_OK or else OID_L = 0 or else not Can_Read (DER, P, OID_L)
+                          or else P + OID_L >= Seq_E
+                        then
+                           return False;
+                        end if;
+                        declare
+                           Is_CN : constant Boolean :=
+                             OID_L = 3
+                             and then DER (P) = 16#55#
+                             and then DER (P + 1) = 16#04#
+                             and then DER (P + 2) = 16#03#;
+                        begin
+                           P := P + OID_L;
+                           if P >= Seq_E or else P > DER'Last then return False; end if;
+                           P := P + 1;  --  value tag
+                           if P > DER'Last then return False; end if;
+                           L_OK := True;
+                           Parse_Length (DER, P, Val_L, L_OK);
+                           if not L_OK or else not Can_Read (DER, P, Val_L)
+                             or else P + Val_L /= Seq_E
+                           then
+                              return False;
+                           end if;
+                           if Is_CN and then Val_L > 0 then
+                              if not Single_CN_In_SAN (P, Val_L) then
+                                 return False;
+                              end if;
+                           end if;
+                        end;
+                        P := Seq_E;
+                     end loop;
+                     P := Set_E;
+                  end loop;
+                  return True;
+               end;
             end if;
          end;
+      end if;
 
-         --  Both have non-WS content remaining
-         if P1 >= E1 or P2 >= E2
-            or P1 > D1'Last or P2 > D2'Last
-         then
-            return P1 >= E1 and P2 >= E2;
+      --  Fallback when S_Subject_Raw is absent
+      if not CN.Present or else CN.Last < CN.First then
+         return True;
+      end if;
+      return Single_CN_In_SAN (CN.First, Span_Length (CN));
+   end CN_In_SAN;
+
+   --  RFC 5280 §7.1 / RFC 4518 §2.6.1: DirectoryString tag predicate.
+   --  All four RFC 5280 DirectoryString encodings participate in
+   --  cross-type normalized comparison: UTF8String (0x0C),
+   --  PrintableString (0x13), UniversalString (0x1C), BMPString (0x1E).
+   function Is_Dir_String_Tag (T : Byte) return Boolean is
+     (T = 16#0C# or else T = 16#13# or else T = 16#1C# or else T = 16#1E#);
+
+   --  Broader string-like tag predicate covering ALL X.680 ASN.1 string types
+   --  (DirectoryString, TeletexString 0x14, IA5String 0x16, NumericString 0x12,
+   --  VideotexString 0x15, GraphicString 0x19, VisibleString 0x1A,
+   --  GeneralString 0x1B) for fail-closed excluded directoryName matching
+   --  (prevents tag-smuggling bypass of exclusions).
+   function Is_Excl_String_Tag (T : Byte) return Boolean is
+     (Is_Dir_String_Tag (T)
+      or else T in 16#12# | 16#14# | 16#15# | 16#16# | 16#19# | 16#1A# | 16#1B#);
+
+   --  ASCII case-fold for Unicode code points (RFC 5280 §7.1 / BoringSSL).
+   function Fold_ASCII_CP (CP : Unsigned_32) return Unsigned_32 is
+     (if CP in 16#41# .. 16#5A# then CP + 32 else CP);
+
+   --  Decode one Unicode scalar value from a string buffer.
+   --  Rejects invalid UTF-8 (overlong, surrogates, > U+10FFFF, truncated),
+   --  non-ASCII PrintableString/IA5String, UTF-16 surrogates in BMPString,
+   --  and surrogates / > U+10FFFF / misaligned tails in UniversalString.
+   procedure Next_Dir_Codepoint
+     (D   : in     Byte_Seq;
+      Tag : in     Byte;
+      P   : in out N32;
+      E   : in     N32;
+      CP  :    out Unsigned_32;
+      OK  :    out Boolean)
+   with Pre  => D'First = 0 and then D'Last < N32'Last
+                and then Is_Excl_String_Tag (Tag)
+                and then P < E
+                and then E <= D'Last + 1,
+        Post => (if OK then P > P'Old and then P <= E else P = P'Old)
+   is
+      B0 : constant Byte := D (P);
+   begin
+      CP := 0;
+      OK := False;
+
+      if Tag = 16#13# or else Tag = 16#16# then
+         --  PrintableString / IA5String: 7-bit ASCII
+         if B0 >= 16#80# then
+            return;
+         end if;
+         CP := Unsigned_32 (B0);
+         P  := P + 1;
+         OK := True;
+
+      elsif Tag in 16#12# | 16#14# | 16#15# | 16#19# | 16#1A# | 16#1B# then
+         --  Single-octet ASN.1 strings (T61, Numeric, Videotex, Graphic,
+         --  Visible, General): decode one octet per character.
+         CP := Unsigned_32 (B0);
+         P  := P + 1;
+         OK := True;
+
+      elsif Tag = 16#0C# then
+         --  UTF8String (RFC 3629 strict)
+         if B0 < 16#80# then
+            CP := Unsigned_32 (B0);
+            P  := P + 1;
+            OK := True;
+         elsif B0 in 16#C2# .. 16#DF# then
+            if E - P < 2 then return; end if;
+            declare
+               B1 : constant Byte := D (P + 1);
+            begin
+               if B1 not in 16#80# .. 16#BF# then return; end if;
+               CP := Shift_Left (Unsigned_32 (B0 and 16#1F#), 6)
+                     or Unsigned_32 (B1 and 16#3F#);
+               P  := P + 2;
+               OK := True;
+            end;
+         elsif B0 in 16#E0# .. 16#EF# then
+            if E - P < 3 then return; end if;
+            declare
+               B1 : constant Byte := D (P + 1);
+               B2 : constant Byte := D (P + 2);
+            begin
+               if B1 not in 16#80# .. 16#BF#
+                 or else B2 not in 16#80# .. 16#BF#
+               then
+                  return;
+               end if;
+               if B0 = 16#E0# and then B1 < 16#A0# then return; end if;
+               if B0 = 16#ED# and then B1 > 16#9F# then return; end if;
+               CP := Shift_Left (Unsigned_32 (B0 and 16#0F#), 12)
+                     or Shift_Left (Unsigned_32 (B1 and 16#3F#), 6)
+                     or Unsigned_32 (B2 and 16#3F#);
+               P  := P + 3;
+               OK := True;
+            end;
+         elsif B0 in 16#F0# .. 16#F4# then
+            if E - P < 4 then return; end if;
+            declare
+               B1 : constant Byte := D (P + 1);
+               B2 : constant Byte := D (P + 2);
+               B3 : constant Byte := D (P + 3);
+            begin
+               if B1 not in 16#80# .. 16#BF#
+                 or else B2 not in 16#80# .. 16#BF#
+                 or else B3 not in 16#80# .. 16#BF#
+               then
+                  return;
+               end if;
+               if B0 = 16#F0# and then B1 < 16#90# then return; end if;
+               if B0 = 16#F4# and then B1 > 16#8F# then return; end if;
+               CP := Shift_Left (Unsigned_32 (B0 and 16#07#), 18)
+                     or Shift_Left (Unsigned_32 (B1 and 16#3F#), 12)
+                     or Shift_Left (Unsigned_32 (B2 and 16#3F#), 6)
+                     or Unsigned_32 (B3 and 16#3F#);
+               P  := P + 4;
+               OK := True;
+            end;
          end if;
 
-         --  Check for whitespace runs — collapse to single match
-         Consume_WS (D1, P1, E1, WS1);
-         Consume_WS (D2, P2, E2, WS2);
+      elsif Tag = 16#1E# then
+         --  BMPString: UTF-16BE (2 bytes per code point, no surrogates)
+         if E - P < 2 then return; end if;
+         declare
+            CU : constant Unsigned_32 :=
+              Shift_Left (Unsigned_32 (B0), 8) or Unsigned_32 (D (P + 1));
+         begin
+            if CU in 16#D800# .. 16#DFFF# then return; end if;
+            CP := CU;
+            P  := P + 2;
+            OK := True;
+         end;
+
+      elsif Tag = 16#1C# then
+         --  UniversalString: UTF-32BE (4 bytes per code point)
+         if E - P < 4 then return; end if;
+         declare
+            U : constant Unsigned_32 :=
+              Shift_Left (Unsigned_32 (B0), 24)
+              or Shift_Left (Unsigned_32 (D (P + 1)), 16)
+              or Shift_Left (Unsigned_32 (D (P + 2)), 8)
+              or Unsigned_32 (D (P + 3));
+         begin
+            if U > 16#0010_FFFF# or else U in 16#D800# .. 16#DFFF# then
+               return;
+            end if;
+            CP := U;
+            P  := P + 4;
+            OK := True;
+         end;
+      end if;
+   end Next_Dir_Codepoint;
+
+   --  Advance past zero or more ASCII SPACE (U+0020) code points ONLY.
+   --  Per RFC 4518 §2.6.1 / RFC 5280 §7.1, TAB (0x09) is NOT insignificant
+   --  whitespace and MUST NOT be stripped or collapsed.
+   --  Returns OK = False if an invalid encoding is encountered at the
+   --  next code point.
+   procedure Consume_Spaces
+     (D         : in     Byte_Seq;
+      Tag       : in     Byte;
+      P         : in out N32;
+      E         : in     N32;
+      Had_Space :    out Boolean;
+      OK        :    out Boolean)
+   with Pre  => D'First = 0 and then D'Last < N32'Last
+                and then Is_Excl_String_Tag (Tag)
+                and then P <= E
+                and then E <= D'Last + 1,
+        Post => P >= P'Old and then P <= E
+   is
+      Next_P : N32;
+      CP     : Unsigned_32;
+      Step_OK : Boolean;
+   begin
+      Had_Space := False;
+      OK := True;
+      while P < E loop
+         pragma Loop_Variant (Decreases => E - P);
+         pragma Loop_Invariant (P >= P'Loop_Entry and P <= E);
+         Next_P := P;
+         Next_Dir_Codepoint (D, Tag, Next_P, E, CP, Step_OK);
+         if not Step_OK then
+            OK := False;
+            return;
+         end if;
+         if CP = 16#20# then
+            Had_Space := True;
+            P := Next_P;
+         else
+            return;
+         end if;
+      end loop;
+   end Consume_Spaces;
+
+   --  RFC 5280 §7.1: Compare two DirectoryString values with normalization.
+   --  - Supports cross-type equality across UTF8String (0x0C),
+   --    PrintableString (0x13), UniversalString (0x1C), and BMPString (0x1E)
+   --  - ASCII case-insensitive (A-Z -> a-z)
+   --  - Strips leading and trailing ASCII space (0x20 ONLY, never TAB 0x09)
+   --  - Collapses internal runs of ASCII space (0x20) to a single space
+   --  - Fails closed (False) on any malformed UTF-8 / surrogate / >U+10FFFF
+   function Normalized_Dir_Equal
+     (D1 : Byte_Seq; Tag1 : Byte; S1 : N32; L1 : N32;
+      D2 : Byte_Seq; Tag2 : Byte; S2 : N32; L2 : N32;
+      Fail_On_Error : Boolean := False) return Boolean
+   with Pre => D1'First = 0 and then D1'Last < N32'Last
+               and then D2'First = 0 and then D2'Last < N32'Last
+               and then Is_Excl_String_Tag (Tag1)
+               and then Is_Excl_String_Tag (Tag2)
+               and then (L1 = 0 or else Can_Read (D1, S1, L1))
+               and then (L2 = 0 or else Can_Read (D2, S2, L2))
+   is
+      P1 : N32 := (if L1 = 0 then 0 else S1);
+      P2 : N32 := (if L2 = 0 then 0 else S2);
+      E1 : constant N32 := (if L1 = 0 then 0 else S1 + L1);
+      E2 : constant N32 := (if L2 = 0 then 0 else S2 + L2);
+      CP1, CP2 : Unsigned_32;
+      WS1, WS2 : Boolean;
+      OK1, OK2 : Boolean;
+   begin
+      --  Strip leading ASCII spaces (0x20 only)
+      Consume_Spaces (D1, Tag1, P1, E1, WS1, OK1);
+      Consume_Spaces (D2, Tag2, P2, E2, WS2, OK2);
+      if not OK1 or else not OK2 then
+         return Fail_On_Error;
+      end if;
+
+      --  Both P1 and P2 now point at non-space code points (or end)
+      while P1 < E1 and then P2 < E2 loop
+         pragma Loop_Variant (Decreases => E1 - P1);
+         pragma Loop_Invariant (P1 <= E1 and P2 <= E2);
+
+         Next_Dir_Codepoint (D1, Tag1, P1, E1, CP1, OK1);
+         Next_Dir_Codepoint (D2, Tag2, P2, E2, CP2, OK2);
+         if not OK1 or else not OK2 then
+            return Fail_On_Error;
+         end if;
+
+         if Fold_ASCII_CP (CP1) /= Fold_ASCII_CP (CP2) then
+            return False;
+         end if;
+
+         --  Consume any following ASCII space run (0x20 only)
+         Consume_Spaces (D1, Tag1, P1, E1, WS1, OK1);
+         Consume_Spaces (D2, Tag2, P2, E2, WS2, OK2);
+         if not OK1 or else not OK2 then
+            return Fail_On_Error;
+         end if;
+
+         --  Trailing spaces at the end of both strings are ignored
+         if P1 = E1 and then P2 = E2 then
+            return True;
+         end if;
+         if P1 = E1 or else P2 = E2 then
+            return False;
+         end if;
+
+         --  Internal space runs collapse to one space: both must agree on
+         --  whether space occurred between consecutive non-space chars.
          if WS1 /= WS2 then
             return False;
          end if;
-         if WS1 then
-            --  Both consumed WS, continue to next non-WS char
-            null;
-         else
-            --  Compare next character (case-insensitive)
-            if P1 > D1'Last or P2 > D2'Last then
-               return False;
-            end if;
-            C1 := To_Lower (D1 (P1));
-            C2 := To_Lower (D2 (P2));
-            if C1 /= C2 then
-               return False;
-            end if;
-            P1 := P1 + 1;
-            P2 := P2 + 1;
-         end if;
-         if Fuel = 0 then
-            return False;
-         end if;
-         Fuel := Fuel - 1;
       end loop;
-      --  If we get here, at least one pointer reached the end.
-      --  Check if both are at/past end (after trimming trailing WS).
-      declare
-         T1 : N32 := P1;
-         T2 : N32 := P2;
-      begin
-         Skip_WS (D1, T1, E1);
-         Skip_WS (D2, T2, E2);
-         return T1 >= E1 and T2 >= E2;
-      end;
-   end Normalized_String_Equal;
+
+      return P1 = E1 and then P2 = E2;
+   end Normalized_Dir_Equal;
 
    --  RFC 5280 7.1 attribute-value comparison and RDN walking. Package
    --  level so Issuer_Matches and Satisfies_Name_Constraints share them.
-   --  Compare two attribute values.  For PrintableString (0x13) and
-   --  UTF8String (0x0C), use normalized comparison.  For everything
-   --  else, use byte-exact.
+   --  Compare two attribute values.  For all four RFC 5280 DirectoryString
+   --  types (UTF8String 0x0C, PrintableString 0x13, UniversalString 0x1C,
+   --  BMPString 0x1E), use cross-type normalized comparison.  For everything
+   --  else, use byte-exact comparison with matching tags.
    function Attr_Value_Equal
      (D1 : Byte_Seq; Tag1 : Byte; S1 : N32; L1 : N32;
       D2 : Byte_Seq; Tag2 : Byte; S2 : N32; L2 : N32) return Boolean
@@ -945,13 +1258,13 @@ is
                and (L2 = 0 or else Can_Read (D2, S2, L2))
    is
    begin
-      --  Both must be string types for normalized comparison
-      if (Tag1 = 16#13# or Tag1 = 16#0C#)
-         and (Tag2 = 16#13# or Tag2 = 16#0C#)
+      --  Both must be DirectoryString types for normalized comparison,
+      --  or both IA5String (RFC 4517 caseIgnoreIA5Match, e.g. DC / emailAddress).
+      if (Is_Dir_String_Tag (Tag1) and then Is_Dir_String_Tag (Tag2))
+        or else (Tag1 = 16#16# and then Tag2 = 16#16#)
       then
-         if L1 = 0 and L2 = 0 then return True; end if;
-         if L1 = 0 or L2 = 0 then return False; end if;
-         return Normalized_String_Equal (D1, S1, L1, D2, S2, L2);
+         if L1 = 0 and then L2 = 0 then return True; end if;
+         return Normalized_Dir_Equal (D1, Tag1, S1, L1, D2, Tag2, S2, L2);
       end if;
 
       --  Non-string: tags AND bytes must match (RFC 5280 7.1)
@@ -1242,7 +1555,8 @@ is
       --  names outside that subtree.
       --  A constraint with a leading dot (".example.com") is malformed:
       --  RFC 5280 4.2.1.10 allows the leading period for URI constraints
-      --  only. DNS_Subtrees_Well_Formed rejects the certificate outright
+      --  only. Valid_General_Subtrees (enforced once in X509.Parse and required
+      --  via Pre => Name_Constraints_Vetted) rejects the certificate outright
       --  (before this the dot was compared literally, which happened to
       --  fail closed on the permitted side but failed OPEN on the
       --  excluded side).
@@ -1415,147 +1729,6 @@ is
             return True;
          end;
       end DNS_Matches_Constraint;
-
-      --  Structural check of a subtrees span: every GeneralSubtree is a
-      --  readable SEQUENCE that makes forward progress and ends exactly
-      --  at the span, and every dNSName base has a readable, non-empty
-      --  body that does not start with '.' (RFC 5280 4.2.1.10: a leading
-      --  period is a URI-constraint form, not a dNSName one; x509-limbo
-      --  nc::invalid-dnsname-leading-period). The match walkers below
-      --  stop silently on anything else,
-      --  which is fail-closed for permitted subtrees but fail-OPEN for
-      --  excluded ones (a constraint that cannot be decoded excludes
-      --  nothing). Satisfies_Name_Constraints runs this first and rejects
-      --  the certificate instead: an issuer whose constraints we cannot
-      --  read cannot be shown to permit this name.
-      function DNS_Subtrees_Well_Formed (Subtrees : Span) return Boolean
-      with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
-      is
-         --  Verify an IP netmask is contiguous 1-bits followed by 0-bits
-         --  (RFC 5280 4.2.1.10 / RFC 4632 CIDR prefix mask).
-         function Contiguous_Mask (Start, Len : N32) return Boolean
-         with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
-                     and Len in 4 | 16 and Can_Read (Issuer_DER, Start, Len)
-         is
-            Seen_Zero : Boolean := False;
-         begin
-            for I in N32 range 0 .. Len - 1 loop
-               pragma Loop_Invariant (Start + I <= Issuer_DER'Last);
-               declare
-                  B : constant Byte := Issuer_DER (Start + I);
-               begin
-                  if Seen_Zero then
-                     if B /= 0 then return False; end if;
-                  elsif B /= 16#FF# then
-                     Seen_Zero := True;
-                     --  Valid transition byte: 0x00, 0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE
-                     if B not in 16#00# | 16#80# | 16#C0# | 16#E0#
-                               | 16#F0# | 16#F8# | 16#FC# | 16#FE#
-                     then
-                        return False;
-                     end if;
-                  end if;
-               end;
-            end loop;
-            return True;
-         end Contiguous_Mask;
-
-         P     : N32;
-         S_End : N32;
-      begin
-         if not Subtrees.Present then
-            return True;
-         end if;
-         if Subtrees.Last < Subtrees.First or else Subtrees.Last > Issuer_DER'Last then
-            return False;
-         end if;
-         P := Subtrees.First;
-         S_End := Subtrees.Last + 1;
-         while P < S_End and then P <= Issuer_DER'Last loop
-            pragma Loop_Invariant
-              (Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last);
-            pragma Loop_Invariant (P >= Issuer_DER'First and P < S_End);
-            pragma Loop_Variant (Decreases => S_End - P);
-            if Issuer_DER (P) /= TAG_SEQUENCE then
-               return False;
-            end if;
-            declare
-               GS_Len : N32;
-               GS_End : N32;
-               GS_OK  : Boolean := True;
-               GS_P   : N32;
-            begin
-               GS_P := P + 1;
-               if GS_P > Issuer_DER'Last then
-                  return False;
-               end if;
-               Parse_Length (Issuer_DER, GS_P, GS_Len, GS_OK);
-               if not GS_OK or else GS_Len = 0
-                 or else not Can_Read (Issuer_DER, GS_P, GS_Len)
-               then
-                  return False;
-               end if;
-               GS_End := GS_P + GS_Len;
-               if GS_End <= P or else GS_End > S_End then
-                  return False;
-               end if;
-               --  Parse the single GeneralName base inside GeneralSubtree.
-               --  RFC 5280 4.2.1.10 forbids minimum/maximum fields in X.509;
-               --  requiring Base_P + Base_Len = GS_End rejects them and any trailing garbage.
-               declare
-                  Base_Tag : constant Byte := Issuer_DER (GS_P);
-                  Base_Len : N32;
-                  Base_OK  : Boolean := True;
-                  Base_P   : N32 := GS_P + 1;
-               begin
-                  if Base_P > Issuer_DER'Last then
-                     return False;
-                  end if;
-                  Parse_Length (Issuer_DER, Base_P, Base_Len, Base_OK);
-                  if not Base_OK
-                    or else not Can_Read (Issuer_DER, Base_P, Base_Len)
-                    or else Base_P + Base_Len /= GS_End
-                  then
-                     return False;
-                  end if;
-                  if Base_Tag = GN_DNS_NAME then
-                     if Base_Len = 0
-                       or else Issuer_DER (Base_P) = 16#2E#
-                       or else Issuer_DER (Base_P + Base_Len - 1) = 16#2E#
-                     then
-                        return False;
-                     end if;
-                     --  Reject wildcards ('*') and empty labels ("..") in dNSName constraints
-                     for K in N32 range 0 .. Base_Len - 1 loop
-                        pragma Loop_Invariant (Base_P + K <= Issuer_DER'Last);
-                        if Issuer_DER (Base_P + K) = 16#2A# then
-                           return False;
-                        end if;
-                        if Issuer_DER (Base_P + K) = 16#2E# and then K > 0
-                          and then Issuer_DER (Base_P + K - 1) = 16#2E#
-                        then
-                           return False;
-                        end if;
-                     end loop;
-                  elsif Base_Tag = GN_IP_ADDRESS then
-                     if Base_Len = 8 then
-                        if not Contiguous_Mask (Base_P + 4, 4) then
-                           return False;
-                        end if;
-                     elsif Base_Len = 32 then
-                        if not Contiguous_Mask (Base_P + 16, 16) then
-                           return False;
-                        end if;
-                     else
-                        return False;
-                     end if;
-                  end if;
-               end;
-               P := GS_End;
-            end;
-         end loop;
-         return P = S_End;
-      end DNS_Subtrees_Well_Formed;
 
       --  Walk a subtrees span in Issuer_DER and check if any dNSName
       --  entry matches the given cert DNS SAN entry.
@@ -1871,7 +2044,19 @@ is
                  (Cert_DER, VT1, VS1, VL1,
                   Issuer_DER, VT2, VS2, VL2)
                then
-                  return False;
+                  --  Under Excluded => True, prevent tag-smuggling bypass
+                  --  (e.g. T61String/IA5String vs UTF8String/PrintableString)
+                  --  by cross-matching all string-like ASN.1 tags case-insensitively.
+                  if not (Excluded
+                          and then Is_Excl_String_Tag (VT1)
+                          and then Is_Excl_String_Tag (VT2)
+                          and then Normalized_Dir_Equal
+                            (Cert_DER, VT1, VS1, VL1,
+                             Issuer_DER, VT2, VS2, VL2,
+                             Fail_On_Error => True))
+                  then
+                     return False;
+                  end if;
                end if;
             end loop;
             return True;
@@ -2059,14 +2244,16 @@ is
       --  complete mailbox (contains '@', compared whole) or a host /
       --  domain applied to the mailbox's host part.
       function Email_In_Constraint
-        (M_First : N32; M_Len : N32;
-         C_First : N32; C_Len : N32) return Boolean
+        (M_First    : N32; M_Len : N32;
+         C_First    : N32; C_Len : N32;
+         Fold_Local : Boolean := False) return Boolean
       with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
                   and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
       is
          At_Pos : N32 := 0;
-         Has_At : Boolean := False;
-         C_Has_At : Boolean := False;
+         C_At_Pos : N32 := 0;
+         C_At_Cnt : N32 := 0;
+         M_At_Cnt : N32 := 0;
       begin
          if M_Len = 0 or else C_Len = 0
            or else not Can_Read (Cert_DER, M_First, M_Len)
@@ -2076,16 +2263,45 @@ is
          end if;
          for I in N32 range 0 .. C_Len - 1 loop
             pragma Loop_Invariant (I <= C_Len - 1);
+            pragma Loop_Invariant (C_At_Pos < C_Len);
+            pragma Loop_Invariant (C_At_Cnt <= I);
             if Issuer_DER (C_First + I) = 16#40# then
-               C_Has_At := True;
+               C_At_Pos := I;
+               C_At_Cnt := C_At_Cnt + 1;
             end if;
          end loop;
-         if C_Has_At then
-            --  whole-mailbox constraint
-            if M_Len /= C_Len then
+         for I in N32 range 0 .. M_Len - 1 loop
+            pragma Loop_Invariant (I <= M_Len - 1);
+            pragma Loop_Invariant (At_Pos < M_Len);
+            pragma Loop_Invariant (M_At_Cnt <= I);
+            if Cert_DER (M_First + I) = 16#40# then
+               At_Pos := I;
+               M_At_Cnt := M_At_Cnt + 1;
+            end if;
+         end loop;
+         if M_At_Cnt /= 1 or else At_Pos = 0 or else At_Pos = M_Len - 1 then
+            return False;
+         end if;
+         if C_At_Cnt > 0 then
+            --  RFC 5280 §4.2.1.10 whole-mailbox constraint: domain-part is
+            --  case-insensitive; local-part is folded when Fold_Local is True
+            --  (Subject emailAddress per §4.2.1.10 and fail-closed exclusions).
+            if C_At_Cnt /= 1 or else M_Len /= C_Len or else At_Pos /= C_At_Pos then
                return False;
             end if;
-            for I in N32 range 0 .. C_Len - 1 loop
+            for I in N32 range 0 .. At_Pos - 1 loop
+               pragma Loop_Invariant (I <= At_Pos - 1);
+               if Fold_Local then
+                  if To_Lower (Cert_DER (M_First + I)) /= To_Lower (Issuer_DER (C_First + I)) then
+                     return False;
+                  end if;
+               else
+                  if Cert_DER (M_First + I) /= Issuer_DER (C_First + I) then
+                     return False;
+                  end if;
+               end if;
+            end loop;
+            for I in N32 range At_Pos + 1 .. C_Len - 1 loop
                pragma Loop_Invariant (I <= C_Len - 1);
                if To_Lower (Cert_DER (M_First + I)) /= To_Lower (Issuer_DER (C_First + I)) then
                   return False;
@@ -2093,65 +2309,78 @@ is
             end loop;
             return True;
          end if;
-         for I in N32 range 0 .. M_Len - 1 loop
-            pragma Loop_Invariant (I <= M_Len - 1);
-            if Cert_DER (M_First + I) = 16#40# then
-               At_Pos := I;
-               Has_At := True;
-            end if;
-         end loop;
-         if not Has_At or else At_Pos = M_Len - 1 then
-            return False;
-         end if;
          return Host_In_Constraint
            (M_First + At_Pos + 1, M_Len - At_Pos - 1, C_First, C_Len);
       end Email_In_Constraint;
 
-      --  URI: the constraint applies to the host of the authority part.
-      --  host = after "//", up to '/', '?' or '#', minus any "user@" and
-      --  ":port". A URI with no authority matches no constraint.
-      function URI_In_Constraint
-        (U_First : N32; U_Len : N32;
-         C_First : N32; C_Len : N32) return Boolean
-      with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
-                  and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
+      --  Unified RFC 3986 + RFC 5280 §4.2.1.10 URI authority/host extractor
+      --  shared by both URI_In_Constraint and Is_Valid_URI_For_NC.
+      --  Requires ALPHA *(ALPHA/DIGIT/'+'/'-'/'.') "://", forbids backslash
+      --  ('\') in authority (X509-R6-M2), allows at most one '@' with strict
+      --  RFC 3986 userinfo charset, rejects IP literals and leading/trailing/
+      --  empty dots, requires strict DNS host chars and numeric-only port.
+      procedure Extract_URI_Host
+        (U_First : in     N32;
+         U_Len   : in     N32;
+         H_First :    out N32;
+         H_Len   :    out N32;
+         OK      :    out Boolean)
+      with Pre  => Cert_DER'First = 0 and Cert_DER'Last < N32'Last,
+           Post => (if OK then H_Len > 0 and then Can_Read (Cert_DER, H_First, H_Len))
       is
-         Auth_Start : N32 := 0;
-         Found      : Boolean := False;
+         Colon_Pos : N32 := 0;
+         Found_Col : Boolean := False;
       begin
-         if U_Len < 3 or else C_Len = 0
+         H_First := 0;
+         H_Len   := 0;
+         OK      := False;
+         if U_Len < 5
+           or else U_Len > N32 (Natural'Last)
            or else not Can_Read (Cert_DER, U_First, U_Len)
          then
-            return False;
+            return;
          end if;
-         --  Offsets into the URI are kept in Natural (U_Len is bounded
-         --  below by the guard above and above by Natural'Last here), so
-         --  the loop arithmetic is plain signed arithmetic with no modular
-         --  wrap for the provers to worry about; U_First + N32 (Off) stays
-         --  inside the range Can_Read established.
-         if U_Len > N32 (Natural'Last) then
-            return False;
-         end if;
-         --  find "//"
-         for I in N32 range 0 .. U_Len - 2 loop
-            pragma Loop_Invariant (I <= U_Len - 2);
-            if not Found
-              and then Cert_DER (U_First + I) = 16#2F#
-              and then Cert_DER (U_First + I + 1) = 16#2F#
-            then
-               Auth_Start := I + 2;
-               Found := True;
+         --  First character of scheme MUST be ASCII ALPHA.
+         declare
+            C0 : constant Byte := Cert_DER (U_First);
+         begin
+            if not (C0 in 16#41# .. 16#5A# | 16#61# .. 16#7A#) then
+               return;
             end if;
+         end;
+         --  Find ':' ending scheme; every preceding char must be a valid scheme char.
+         for I in N32 range 1 .. U_Len - 1 loop
+            pragma Loop_Invariant (I < U_Len);
+            declare
+               Ch : constant Byte := Cert_DER (U_First + I);
+            begin
+               if Ch = 16#3A# then
+                  Colon_Pos := I;
+                  Found_Col := True;
+                  exit;
+               elsif not (Ch in 16#41# .. 16#5A# | 16#61# .. 16#7A#
+                              | 16#30# .. 16#39# | 16#2B# | 16#2D# | 16#2E#)
+               then
+                  return;
+               end if;
+            end;
          end loop;
-         if not Found or else Auth_Start >= U_Len then
-            return False;
+         if not Found_Col or else Colon_Pos + 3 >= U_Len then
+            return;
+         end if;
+         --  Must have "://" immediately after scheme.
+         if Cert_DER (U_First + Colon_Pos + 1) /= 16#2F#
+           or else Cert_DER (U_First + Colon_Pos + 2) /= 16#2F#
+         then
+            return;
          end if;
          declare
-            UL    : constant Natural := Natural (U_Len);
-            AS    : constant Natural := Natural (Auth_Start);
-            A_End : Natural := UL;    --  authority ends at '/', '?' or '#'
-            H_Off : Natural := AS;    --  host starts after any "userinfo@"
-            H_End : Natural;          --  host ends at ':' (port) or A_End
+            UL       : constant Natural := Natural (U_Len);
+            AS       : constant Natural := Natural (Colon_Pos + 3);
+            A_End    : Natural := UL;
+            H_Off    : Natural := AS;
+            At_Count : Natural := 0;
+            H_End    : Natural;
          begin
             for I in AS .. UL - 1 loop
                pragma Loop_Invariant (A_End = UL or else A_End < I);
@@ -2162,12 +2391,52 @@ is
                   A_End := I;
                end if;
             end loop;
+            --  Forbid backslash ('\') and control/whitespace anywhere in authority;
+            --  allow at most one '@' separating userinfo from host.
             for I in AS .. A_End - 1 loop
                pragma Loop_Invariant (H_Off >= AS and H_Off <= A_End);
-               if Cert_DER (U_First + N32 (I)) = 16#40# then
-                  H_Off := I + 1;
-               end if;
+               pragma Loop_Invariant (At_Count <= I - AS);
+               declare
+                  Ch : constant Byte := Cert_DER (U_First + N32 (I));
+               begin
+                  if Ch = 16#5C# or else Ch <= 16#20# or else Ch >= 16#7F# then
+                     return;
+                  end if;
+                  if Ch = 16#40# then
+                     At_Count := At_Count + 1;
+                     if At_Count > 1 then
+                        return;
+                     end if;
+                     H_Off := I + 1;
+                  end if;
+               end;
             end loop;
+            --  If userinfo is present, validate RFC 3986 userinfo charset
+            --  (unreserved / pct-encoded / sub-delims / ':').
+            if At_Count = 1 then
+               for I in AS .. H_Off - 2 loop
+                  declare
+                     Ch : constant Byte := Cert_DER (U_First + N32 (I));
+                  begin
+                     if not (Ch in 16#41# .. 16#5A# | 16#61# .. 16#7A#
+                                 | 16#30# .. 16#39#
+                                 | 16#2D# | 16#2E# | 16#5F# | 16#7E#
+                                 | 16#21# | 16#24# | 16#25# | 16#26#
+                                 | 16#27# | 16#28# | 16#29# | 16#2A#
+                                 | 16#2B# | 16#2C# | 16#3A# | 16#3B# | 16#3D#)
+                     then
+                        return;
+                     end if;
+                  end;
+               end loop;
+            end if;
+            if H_Off >= A_End then
+               return;
+            end if;
+            --  Reject bracketed IP literals (RFC 5280 §4.2.1.10 DNS-host only).
+            if Cert_DER (U_First + N32 (H_Off)) = 16#5B# then
+               return;
+            end if;
             H_End := A_End;
             for I in H_Off .. A_End - 1 loop
                pragma Loop_Invariant (H_End = A_End or else H_End < I);
@@ -2177,22 +2446,156 @@ is
                end if;
             end loop;
             if H_End <= H_Off then
-               return False;
+               return;
             end if;
-            return Host_In_Constraint
-              (U_First + N32 (H_Off), N32 (H_End - H_Off), C_First, C_Len);
+            --  If ':port' is present, port must be non-empty ASCII digits only.
+            if H_End < A_End then
+               if H_End + 1 >= A_End then
+                  return;
+               end if;
+               for I in H_End + 1 .. A_End - 1 loop
+                  if Cert_DER (U_First + N32 (I)) not in 16#30# .. 16#39# then
+                     return;
+                  end if;
+               end loop;
+            end if;
+            --  Strict DNS host: no leading/trailing '.', no "..", DNS chars only.
+            if Cert_DER (U_First + N32 (H_Off)) = 16#2E#
+              or else Cert_DER (U_First + N32 (H_End - 1)) = 16#2E#
+            then
+               return;
+            end if;
+            for I in H_Off .. H_End - 1 loop
+               declare
+                  Ch : constant Byte := Cert_DER (U_First + N32 (I));
+               begin
+                  if not (Ch in 16#41# .. 16#5A# | 16#61# .. 16#7A#
+                              | 16#30# .. 16#39# | 16#2D# | 16#2E#)
+                  then
+                     return;
+                  end if;
+                  if Ch = 16#2E# and then I > H_Off
+                    and then Cert_DER (U_First + N32 (I - 1)) = 16#2E#
+                  then
+                     return;
+                  end if;
+               end;
+            end loop;
+            H_First := U_First + N32 (H_Off);
+            H_Len   := N32 (H_End - H_Off);
+            OK      := True;
          end;
+      end Extract_URI_Host;
+
+      --  URI: the constraint applies to the DNS host of the authority part.
+      function URI_In_Constraint
+        (U_First : N32; U_Len : N32;
+         C_First : N32; C_Len : N32) return Boolean
+      with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+                  and Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
+      is
+         H_First, H_Len : N32;
+         OK             : Boolean;
+      begin
+         if C_Len = 0 then
+            return False;
+         end if;
+         Extract_URI_Host (U_First, U_Len, H_First, H_Len, OK);
+         if not OK then
+            return False;
+         end if;
+         return Host_In_Constraint (H_First, H_Len, C_First, C_Len);
       end URI_In_Constraint;
 
       type IA5_Form is (Form_Email, Form_URI);
 
+      function Is_Valid_URI_For_NC
+        (U_First : N32; U_Len : N32) return Boolean
+      with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+      is
+         H_First, H_Len : N32;
+         OK             : Boolean;
+      begin
+         Extract_URI_Host (U_First, U_Len, H_First, H_Len, OK);
+         return OK;
+      end Is_Valid_URI_For_NC;
+
+      --  RFC 5280 §4.2.1.10 rfc822Name check: strict printable ASCII (no NUL,
+      --  controls, whitespace, angle brackets, comments, quotes, backslash),
+      --  exactly one '@', non-empty local-part, and strict DNS LDH domain
+      --  without leading/trailing '.' or '..'.
+      function Is_Valid_Email_For_NC
+        (M_First : N32; M_Len : N32) return Boolean
+      with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+      is
+         At_Pos   : N32 := 0;
+         At_Count : N32 := 0;
+      begin
+         if M_Len < 3 or else not Can_Read (Cert_DER, M_First, M_Len) then
+            return False;
+         end if;
+         for I in N32 range 0 .. M_Len - 1 loop
+            pragma Loop_Invariant (I < M_Len);
+            pragma Loop_Invariant (At_Pos < M_Len);
+            pragma Loop_Invariant (At_Count <= I);
+            declare
+               Ch : constant Byte := Cert_DER (M_First + I);
+            begin
+               if Ch <= 16#20# or else Ch >= 16#7F#
+                 or else Ch in 16#22# | 16#28# | 16#29#
+                             | 16#2C# | 16#3B# | 16#3C# | 16#3E# | 16#5C#
+               then
+                  return False;
+               end if;
+               if Ch = 16#40# then
+                  At_Pos := I;
+                  At_Count := At_Count + 1;
+               end if;
+            end;
+         end loop;
+         if At_Count /= 1 or else At_Pos = 0 or else At_Pos >= M_Len - 1 then
+            return False;
+         end if;
+         if Cert_DER (M_First + At_Pos + 1) = 16#2E#
+           or else Cert_DER (M_First + M_Len - 1) = 16#2E#
+         then
+            return False;
+         end if;
+         for I in N32 range At_Pos + 1 .. M_Len - 1 loop
+            pragma Loop_Invariant (I > At_Pos and I < M_Len);
+            declare
+               Ch : constant Byte := Cert_DER (M_First + I);
+            begin
+               if not (Ch in 16#41# .. 16#5A# | 16#61# .. 16#7A#
+                           | 16#30# .. 16#39# | 16#2D# | 16#2E#)
+               then
+                  return False;
+               end if;
+               if Ch = 16#2E# and then I > At_Pos + 1
+                 and then Cert_DER (M_First + I - 1) = 16#2E#
+               then
+                  return False;
+               end if;
+            end;
+         end loop;
+         return True;
+      end Is_Valid_Email_For_NC;
+
+      function Is_Well_Formed_IA5_Name
+        (Form : IA5_Form; N_First : N32; N_Len : N32) return Boolean
+      is (if Form = Form_Email
+          then Is_Valid_Email_For_NC (N_First, N_Len)
+          else Is_Valid_URI_For_NC (N_First, N_Len))
+      with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last;
+
       --  Does any GeneralSubtree of the given IA5 form in Subtrees match
       --  the name at (N_First, N_Len) in Cert_DER?
       function Any_IA5_Constraint_Matches
-        (Subtrees : Span;
-         Form     : IA5_Form;
-         N_First  : N32;
-         N_Len    : N32) return Boolean
+        (Subtrees   : Span;
+         Form       : IA5_Form;
+         N_First    : N32;
+         N_Len      : N32;
+         Fold_Local : Boolean := False) return Boolean
       with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
                   and Cert_DER'First = 0 and Cert_DER'Last < N32'Last
       is
@@ -2234,7 +2637,8 @@ is
                           and then Can_Read (Issuer_DER, C_P, C_Len)
                         then
                            if (Form = Form_Email
-                               and then Email_In_Constraint (N_First, N_Len, C_P, C_Len))
+                               and then Email_In_Constraint
+                                 (N_First, N_Len, C_P, C_Len, Fold_Local => Fold_Local))
                              or else (Form = Form_URI
                                       and then URI_In_Constraint (N_First, N_Len, C_P, C_Len))
                            then
@@ -2259,24 +2663,58 @@ is
       with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last;
 
       --  One name of an IA5 form against both subtree lists.
+      --  X509-H5 proof obligation: whenever any URI or rfc822Name constraint
+      --  (permitted OR excluded) applies, a malformed/hostless/trailing-dot
+      --  name MUST fail closed (never return True).
       function IA5_Name_Allowed
-        (Form : IA5_Form; N_First : N32; N_Len : N32) return Boolean
-      with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
-                  and Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+        (Form       : IA5_Form;
+         N_First    : N32;
+         N_Len      : N32;
+         Fold_Local : Boolean := False) return Boolean
+      with Pre  => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
+                   and Cert_DER'First = 0 and Cert_DER'Last < N32'Last,
+           Post => (if IA5_Name_Allowed'Result
+                      and then ((Issuer.S_Excluded_Subtrees.Present
+                                 and then (if Form = Form_Email
+                                           then Has_Email_Constraints (Issuer.S_Excluded_Subtrees)
+                                           else Has_URI_Constraints (Issuer.S_Excluded_Subtrees)))
+                                or else
+                                (Issuer.S_Permitted_Subtrees.Present
+                                 and then (if Form = Form_Email
+                                           then Has_Email_Constraints (Issuer.S_Permitted_Subtrees)
+                                           else Has_URI_Constraints (Issuer.S_Permitted_Subtrees))))
+                    then Is_Well_Formed_IA5_Name (Form, N_First, N_Len))
       is
+         Has_Excl : constant Boolean :=
+           Issuer.S_Excluded_Subtrees.Present
+           and then (if Form = Form_Email
+                     then Has_Email_Constraints (Issuer.S_Excluded_Subtrees)
+                     else Has_URI_Constraints (Issuer.S_Excluded_Subtrees));
+         Has_Perm : constant Boolean :=
+           Issuer.S_Permitted_Subtrees.Present
+           and then (if Form = Form_Email
+                     then Has_Email_Constraints (Issuer.S_Permitted_Subtrees)
+                     else Has_URI_Constraints (Issuer.S_Permitted_Subtrees));
       begin
-         if Issuer.S_Excluded_Subtrees.Present
+         if not Has_Excl and then not Has_Perm then
+            return True;
+         end if;
+         --  X509-H5: fail closed on unparseable/hostless/trailing-dot/IPv6
+         --  URI or malformed rfc822Name whenever any constraint applies.
+         if not Is_Well_Formed_IA5_Name (Form, N_First, N_Len) then
+            return False;
+         end if;
+         if Has_Excl
            and then Any_IA5_Constraint_Matches
-                      (Issuer.S_Excluded_Subtrees, Form, N_First, N_Len)
+                      (Issuer.S_Excluded_Subtrees, Form, N_First, N_Len,
+                       Fold_Local => True)
          then
             return False;
          end if;
-         if Issuer.S_Permitted_Subtrees.Present
-           and then (if Form = Form_Email
-                     then Has_Email_Constraints (Issuer.S_Permitted_Subtrees)
-                     else Has_URI_Constraints (Issuer.S_Permitted_Subtrees))
+         if Has_Perm
            and then not Any_IA5_Constraint_Matches
-                          (Issuer.S_Permitted_Subtrees, Form, N_First, N_Len)
+                          (Issuer.S_Permitted_Subtrees, Form, N_First, N_Len,
+                           Fold_Local => Fold_Local)
          then
             return False;
          end if;
@@ -2289,7 +2727,7 @@ is
       EMAIL_OID : constant Byte_Seq (0 .. 8) :=
         (16#2A#, 16#86#, 16#48#, 16#86#, 16#F7#, 16#0D#, 16#01#, 16#09#, 16#01#);
 
-      function Subject_Emails_Allowed return Boolean
+      function Subject_Emails_Allowed (Check_Permitted : Boolean) return Boolean
       with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
                   and Cert_DER'First = 0 and Cert_DER'Last < N32'Last
       is
@@ -2345,10 +2783,31 @@ is
                            Same := False;
                         end if;
                      end loop;
-                     if Same and then VL > 0 and then Can_Read (Cert_DER, VS, VL)
-                       and then not IA5_Name_Allowed (Form_Email, VS, VL)
-                     then
-                        return False;
+                     if Same then
+                        --  RFC 5280 / RFC 2985: PKCS#9 emailAddress MUST be
+                        --  IA5String (0x16); reject BMPString/UniversalString
+                        --  tag smuggling fail-closed (X509-R7-H1).
+                        if VT /= 16#16#
+                          or else VL = 0
+                          or else not Can_Read (Cert_DER, VS, VL)
+                        then
+                           return False;
+                        end if;
+                        if Check_Permitted then
+                           if not IA5_Name_Allowed
+                             (Form_Email, VS, VL, Fold_Local => True)
+                           then
+                              return False;
+                           end if;
+                        else
+                           if not Is_Valid_Email_For_NC (VS, VL)
+                             or else Any_IA5_Constraint_Matches
+                               (Issuer.S_Excluded_Subtrees, Form_Email, VS, VL,
+                                Fold_Local => True)
+                           then
+                              return False;
+                           end if;
+                        end if;
                      end if;
                   end;
                end if;
@@ -2381,6 +2840,19 @@ is
       end NC_Work_Estimate;
 
    begin  --  Satisfies_Name_Constraints
+      Lemma_Name_Constraints_Vetted (Issuer_DER, Issuer);
+
+      --  X509-H1: fail closed if the issuer has a malformed or empty
+      --  NameConstraints extension (never treat a broken NC as unconstrained).
+      if Issuer.Has_Name_Constraints
+        and then (Issuer.Bad_Ext_Content
+                  or else Issuer.Bad_DER
+                  or else (not Issuer.S_Permitted_Subtrees.Present
+                           and then not Issuer.S_Excluded_Subtrees.Present))
+      then
+         return False;
+      end if;
+
       --  If issuer has no name constraints, everything is allowed
       if not Issuer.S_Permitted_Subtrees.Present
          and not Issuer.S_Excluded_Subtrees.Present
@@ -2408,38 +2880,169 @@ is
          end if;
       end if;
 
-      --  Undecodable subtrees reject the certificate (see
-      --  DNS_Subtrees_Well_Formed): never let a walker's silent stop
-      --  read as "no constraint applies".
-      if not DNS_Subtrees_Well_Formed (Issuer.S_Permitted_Subtrees)
-         or else not DNS_Subtrees_Well_Formed (Issuer.S_Excluded_Subtrees)
-      then
-         return False;
-      end if;
+      --  Validate-once invariant (from Pre => Name_Constraints_Vetted):
+      --  X509.Parse already proved both subtree spans are in range and pass
+      --  Valid_General_Subtrees when Has_Name_Constraints holds without
+      --  Bad_Ext_Content/Bad_DER; no redundant runtime re-walk needed.
+      pragma Assert (NC_Subtrees_Valid (Issuer_DER, Issuer));
 
-      --  Check Subject CN against DNS constraints when no DNS/IP SANs exist.
-      --  When Force_Check_CN is True (leaf cert, including CA-as-leaf under
-      --  Mode_RFC5280), permitted dNSName subtrees bind the CN as well.
-      if Cert.SAN_Num = 0
-         and then Cert.IP_SAN_Num = 0
-         and then Cert.S_Subject_CN.Present
-      then
-         if Issuer.S_Excluded_Subtrees.Present
-           and then Any_DNS_Constraint_Matches
-                      (Issuer.S_Excluded_Subtrees, Cert.S_Subject_CN,
-                       Excluded => True)
-         then
-            return False;
-         end if;
-         if Issuer.S_Permitted_Subtrees.Present
-           and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)
-           and then (not Is_CA (Cert) or else Force_Check_CN)
-           and then not Any_DNS_Constraint_Matches
-                          (Issuer.S_Permitted_Subtrees, Cert.S_Subject_CN,
-                           Excluded => False)
-         then
-            return False;
-         end if;
+      --  Check EVERY Subject CN attribute against DNS constraints when no
+      --  DNS/IP SANs exist (walk S_Subject_Raw so duplicate CNs cannot shadow
+      --  an excluded or unpermitted CN: X509-R7-M2).
+      if Cert.SAN_Num = 0 and then Cert.IP_SAN_Num = 0 then
+         declare
+            function Check_Single_CN (CN_Span : Span) return Boolean
+            with Pre => Issuer_DER'First = 0 and Issuer_DER'Last < N32'Last
+                        and Cert_DER'First = 0 and Cert_DER'Last < N32'Last
+            is
+            begin
+               if not CN_Span.Present or else CN_Span.Last < CN_Span.First
+                 or else CN_Span.Last > Cert_DER'Last
+               then
+                  return False;
+               end if;
+               if Issuer.S_Excluded_Subtrees.Present then
+                  if Any_DNS_Constraint_Matches
+                       (Issuer.S_Excluded_Subtrees, CN_Span,
+                        Excluded => True)
+                  then
+                     return False;
+                  end if;
+                  --  X509-R6-M3: strip single trailing dot ("evil.com.") so FQDN
+                  --  form in CN cannot evade an excluded dNSName constraint.
+                  if CN_Span.Last > CN_Span.First
+                    and then Cert_DER (CN_Span.Last) = 16#2E#
+                  then
+                     declare
+                        CN_Trim : constant Span :=
+                          (First   => CN_Span.First,
+                           Last    => CN_Span.Last - 1,
+                           Present => True);
+                     begin
+                        if Any_DNS_Constraint_Matches
+                             (Issuer.S_Excluded_Subtrees, CN_Trim,
+                              Excluded => True)
+                        then
+                           return False;
+                        end if;
+                     end;
+                  end if;
+               end if;
+               if Issuer.S_Permitted_Subtrees.Present
+                 and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)
+                 and then (not Is_CA (Cert) or else Force_Check_CN)
+                 and then not Any_DNS_Constraint_Matches
+                                (Issuer.S_Permitted_Subtrees, CN_Span,
+                                 Excluded => False)
+               then
+                  return False;
+               end if;
+               return True;
+            end Check_Single_CN;
+
+            Has_Any_DNS_NC : constant Boolean :=
+              (Issuer.S_Excluded_Subtrees.Present
+                 and then Has_DNS_Constraints (Issuer.S_Excluded_Subtrees))
+              or else
+              (Issuer.S_Permitted_Subtrees.Present
+                 and then Has_DNS_Constraints (Issuer.S_Permitted_Subtrees)
+                 and then (not Is_CA (Cert) or else Force_Check_CN));
+            Subj : constant Span := Cert.S_Subject_Raw;
+         begin
+            if Has_Any_DNS_NC then
+               if Subj.Present and then Subj.Last >= Subj.First
+                 and then Span_Length (Subj) > 0
+                 and then Can_Read (Cert_DER, Subj.First, Span_Length (Subj))
+               then
+                  declare
+                     P     : N32 := Subj.First;
+                     E     : constant N32 := Subj.First + Span_Length (Subj);
+                     Set_L, Set_E, Seq_L, Seq_E, OID_L, Val_L : N32;
+                     L_OK  : Boolean;
+                  begin
+                     while P < E and then P <= Cert_DER'Last loop
+                        pragma Loop_Variant (Decreases => E - P);
+                        pragma Loop_Invariant (P >= Subj.First and P <= E);
+                        if Cert_DER (P) /= TAG_SET then return False; end if;
+                        P := P + 1;
+                        if P > Cert_DER'Last then return False; end if;
+                        L_OK := True;
+                        Parse_Length (Cert_DER, P, Set_L, L_OK);
+                        if not L_OK or else Set_L = 0
+                          or else not Can_Read (Cert_DER, P, Set_L)
+                          or else P + Set_L > E
+                        then
+                           return False;
+                        end if;
+                        Set_E := P + Set_L;
+                        while P < Set_E and then P <= Cert_DER'Last loop
+                           pragma Loop_Variant (Decreases => Set_E - P);
+                           pragma Loop_Invariant (P >= Subj.First and P <= Set_E and Set_E <= E);
+                           if Cert_DER (P) /= TAG_SEQUENCE then return False; end if;
+                           P := P + 1;
+                           if P > Cert_DER'Last then return False; end if;
+                           L_OK := True;
+                           Parse_Length (Cert_DER, P, Seq_L, L_OK);
+                           if not L_OK or else Seq_L = 0
+                             or else not Can_Read (Cert_DER, P, Seq_L)
+                             or else P + Seq_L > Set_E
+                           then
+                              return False;
+                           end if;
+                           Seq_E := P + Seq_L;
+                           if P >= Seq_E or else P > Cert_DER'Last
+                             or else Cert_DER (P) /= TAG_OID
+                           then
+                              return False;
+                           end if;
+                           P := P + 1;
+                           if P > Cert_DER'Last then return False; end if;
+                           L_OK := True;
+                           Parse_Length (Cert_DER, P, OID_L, L_OK);
+                           if not L_OK or else OID_L = 0
+                             or else not Can_Read (Cert_DER, P, OID_L)
+                             or else P + OID_L >= Seq_E
+                           then
+                              return False;
+                           end if;
+                           declare
+                              Is_CN : constant Boolean :=
+                                OID_L = 3
+                                and then Cert_DER (P) = 16#55#
+                                and then Cert_DER (P + 1) = 16#04#
+                                and then Cert_DER (P + 2) = 16#03#;
+                           begin
+                              P := P + OID_L;
+                              if P >= Seq_E or else P > Cert_DER'Last then return False; end if;
+                              P := P + 1;  --  value tag
+                              if P > Cert_DER'Last then return False; end if;
+                              L_OK := True;
+                              Parse_Length (Cert_DER, P, Val_L, L_OK);
+                              if not L_OK or else not Can_Read (Cert_DER, P, Val_L)
+                                or else P + Val_L /= Seq_E
+                              then
+                                 return False;
+                              end if;
+                              if Is_CN and then Val_L > 0 then
+                                 if not Check_Single_CN
+                                   ((First => P, Last => P + Val_L - 1, Present => True))
+                                 then
+                                    return False;
+                                 end if;
+                              end if;
+                           end;
+                           P := Seq_E;
+                        end loop;
+                        P := Set_E;
+                     end loop;
+                  end;
+               elsif Cert.S_Subject_CN.Present then
+                  if not Check_Single_CN (Cert.S_Subject_CN) then
+                     return False;
+                  end if;
+               end if;
+            end if;
+         end;
       end if;
 
       --  Check directoryName constraints against the subject DN itself
@@ -2477,14 +3080,14 @@ is
          end if;
       end;
 
-      --  rfc822Name constraints fall back to the subject emailAddress
-      --  attribute when the certificate has no rfc822Name SAN.
-      if not Cert.SAN_Has_Email
-        and then ((Issuer.S_Excluded_Subtrees.Present
-                     and then Has_Email_Constraints (Issuer.S_Excluded_Subtrees))
-                  or (Issuer.S_Permitted_Subtrees.Present
-                        and then Has_Email_Constraints (Issuer.S_Permitted_Subtrees)))
-        and then not Subject_Emails_Allowed
+      --  rfc822Name constraints: enforce BOTH permitted and excluded subtrees
+      --  on Subject emailAddress attributes unconditionally (X509-R7-M1), even
+      --  when the certificate also carries an rfc822Name SAN.
+      if ((Issuer.S_Excluded_Subtrees.Present
+             and then Has_Email_Constraints (Issuer.S_Excluded_Subtrees))
+          or (Issuer.S_Permitted_Subtrees.Present
+                and then Has_Email_Constraints (Issuer.S_Permitted_Subtrees)))
+        and then not Subject_Emails_Allowed (Check_Permitted => True)
       then
          return False;
       end if;

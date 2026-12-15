@@ -75,15 +75,22 @@ is
         Post => (if OK then
                    Is_Valid (V)
                    and then Spans_Valid (V, DER'Last)
+                   and then Status (V) /= Unknown_Status
                    and then (Has_Basic_Response (V) = (Status (V) = Successful))
                    and then Response_Count (V) <= Max_Single_Responses
+                   and then Total_Response_Count (V) = N32 (Response_Count (V))
                    and then Embedded_Cert_Count (V) <= Max_Embedded_Certs
                    and then (if Has_Basic_Response (V) then
-                               TBS (V).Present
+                               Version (V) = 1
+                               and then TBS (V).Present
                                and then Responder_ID (V).Present
+                               and then Sig_Algorithm (V) /= Algo_Unknown
+                               and then Is_Valid_Sig_Algorithm (Sig_Algorithm (V))
                                and then Sig_Length (V) > 0
                                and then Sig_Length (V) <= Max_Sig_Bytes
-                               and then Is_Valid_Date_Time (Produced_At (V))));
+                               and then Is_Valid_Date_Time (Produced_At (V))
+                               and then (for all I in 1 .. Response_Count (V) =>
+                                           Get_Response (V, I).Hash_Algo /= Hash_Unknown)));
 
    function Status (V : OCSP_View) return Response_Status;
 

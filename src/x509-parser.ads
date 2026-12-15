@@ -20,6 +20,15 @@ is
                    and then PK_Length (Cert) <= Max_PK_Bytes
                    and then Sig_Length (Cert) <= Max_Sig_Bytes
                    and then Is_Valid_Date_Time (Not_Before (Cert))
-                   and then Is_Valid_Date_Time (Not_After (Cert)));
+                   and then Is_Valid_Date_Time (Not_After (Cert))
+                   and then Name_Constraints_Vetted (DER, Cert)
+                   and then (PK_Algorithm (Cert) = Algo_Unknown
+                             or else Is_Valid_PK_Algorithm (PK_Algorithm (Cert)))
+                   and then (Sig_Algorithm (Cert) = Algo_Unknown
+                             or else Is_Valid_Sig_Algorithm (Sig_Algorithm (Cert)))
+                   and then (Sig_Algorithm_2 (Cert) = Algo_Unknown
+                             or else Is_Valid_Sig_Algorithm (Sig_Algorithm_2 (Cert)))
+                   and then (if Has_Unhandled_Critical_Policy (Cert) then
+                               Has_Unknown_Critical_Extension (Cert)));
 
 end X509.Parser;
